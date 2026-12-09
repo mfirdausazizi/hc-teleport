@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { carryGit } from "../../src/git-carry/carry.ts";
 import { Hc, type HcExecOptions, type HcExecResult } from "../../src/platform/hc.ts";
 import { HcMachine, LocalMachine } from "../../src/platform/machine.ts";
-import type { Runner } from "../../src/platform/process.ts";
+import { ProcessError, type Runner } from "../../src/platform/process.ts";
 import { preflight } from "../../src/preflight/index.ts";
 import type { AgentAdapter } from "../../src/session/agent-adapter.ts";
 import type { SessionPlan } from "../../src/session/index.ts";
@@ -126,6 +126,161 @@ describe("Pi preflight with differing home paths", () => {
     );
 
     expect(result).toMatchObject({ ok: false, refusal: { reason: "dest_executable_missing" } });
+  });
+
+  type SideKind = "git" | "non_git" | "missing";
+
+  async function runPreflightMatrix(sourceKind: SideKind, destKind: SideKind, sessionOnly: boolean) {
+    const sourceCwd = "/Users/alice/GithubProjects/workspace";
+    const destCwd = "/Users/bob/GithubProjects/workspace";
+    const destPi = "/opt/homebrew/bin/pi";
+
+    const hc: Pick<Hc, "exec"> = {
+      exec: (argv: readonly string[]): Promise<HcExecResult> => {
+        if (argv[0] === "printenv" && argv[1] === "HOME") return Promise.resolve({ code: 0, stdout: "/Users/bob\n", stderr: "" });
+        if (argv[0] === "git" && argv[2] === destCwd) {
+          return destKind === "git"
+            ? Promise.resolve({ code: 0, stdout: `${destCwd}\n`, stderr: "" })
+            : Promise.resolve({ code: 128, stdout: "", stderr: destKind === "missing" ? "cannot change to dir" : "fatal: not a git repository" });
+        }
+        if (argv[0] === "test" && argv[1] === "-d" && argv[2] === destCwd) {
+          return Promise.resolve({ code: destKind === "missing" ? 1 : 0, stdout: "", stderr: "" });
+        }
+        if (argv[0] === "sh" && argv[1] === "-c" && argv[2] === 'command -v "$1"' && argv[4] === "pi") {
+          return Promise.resolve({ code: 0, stdout: `${destPi}\n`, stderr: "" });
+        }
+        if (argv[0] === destPi && argv[1] === "--version") return Promise.resolve({ code: 0, stdout: "1.8.0\n", stderr: "" });
+        if (argv[0] === "test" && argv[1] === "-d" && argv[2] === "/Users/bob/.pi/agent") {
+          return Promise.resolve({ code: 0, stdout: "", stderr: "" });
+        }
+        return Promise.resolve({ code: 1, stdout: "", stderr: "unexpected" });
+      },
+    };
+
+    const run: Runner = (file, args) => {
+      if (file === "git" && args[1] === sourceCwd) {
+        if (sourceKind === "git") return Promise.resolve(`${sourceCwd}\n`);
+        return Promise.reject(new ProcessError("git", sourceKind === "missing" ? "cannot change to dir" : "fatal: not a git repository"));
+      }
+      if (file === "test" && args[0] === "-d" && args[1] === sourceCwd) {
+        if (sourceKind === "missing") return Promise.reject(new ProcessError("test", "exit 1"));
+        return Promise.resolve("");
+      }
+      return Promise.reject(new ProcessError(file, "unexpected"));
+    };
+
+    const adapter = new PiAdapter(new LocalMachine());
+    return preflight(
+      {
+        machine: "fa-mac-mini",
+        ...(sessionOnly ? { sessionOnly: true } : {}),
+        plan: {
+          terminal: "t1wz",
+          source: "local",
+          machine: "fa-mac-mini",
+          cwd: sourceCwd,
+          session: { id: ID, configDir: "/Users/alice/.pi/agent", version: "1.8.0" },
+          transcript: { file: `/Users/alice/.pi/agent/sessions/${encodePiSessionDir(sourceCwd)}/2026-12-09_${ID}.jsonl` },
+          resume: { argv: ["pi", "--session", ID] },
+          relocate: false,
+          adapter,
+          agent: "pi",
+          sourceHome: "/Users/alice",
+        },
+      },
+      { hc, run, adapter },
+    );
+  }
+
+  it.each<{
+    label: string;
+    source: SideKind;
+    dest: SideKind;
+    sessionOnly: boolean;
+    expected: { ok: true } | { ok: false; reason: string; detailContains?: string };
+  }>([
+    { label: "git/git without --session-only -> ok", source: "git", dest: "git", sessionOnly: false, expected: { ok: true } },
+    {
+      label: "git/git with --session-only -> refused session_only_in_git_repo",
+      source: "git",
+      dest: "git",
+      sessionOnly: true,
+      expected: { ok: false, reason: "session_only_in_git_repo", detailContains: "without --session-only" },
+    },
+    {
+      label: "non-git/non-git without --session-only -> refused not_a_repo naming --session-only",
+      source: "non_git",
+      dest: "non_git",
+      sessionOnly: false,
+      expected: { ok: false, reason: "not_a_repo", detailContains: "--session-only" },
+    },
+    { label: "non-git/non-git with --session-only -> ok", source: "non_git", dest: "non_git", sessionOnly: true, expected: { ok: true } },
+    {
+      label: "git/non-git without --session-only -> refused git_state_mismatch",
+      source: "git",
+      dest: "non_git",
+      sessionOnly: false,
+      expected: { ok: false, reason: "git_state_mismatch" },
+    },
+    {
+      label: "git/non-git with --session-only -> refused git_state_mismatch",
+      source: "git",
+      dest: "non_git",
+      sessionOnly: true,
+      expected: { ok: false, reason: "git_state_mismatch" },
+    },
+    {
+      label: "non-git/git without --session-only -> refused git_state_mismatch",
+      source: "non_git",
+      dest: "git",
+      sessionOnly: false,
+      expected: { ok: false, reason: "git_state_mismatch" },
+    },
+    {
+      label: "non-git/git with --session-only -> refused git_state_mismatch",
+      source: "non_git",
+      dest: "git",
+      sessionOnly: true,
+      expected: { ok: false, reason: "git_state_mismatch" },
+    },
+    {
+      label: "missing source without --session-only -> refused source_cwd_missing",
+      source: "missing",
+      dest: "non_git",
+      sessionOnly: false,
+      expected: { ok: false, reason: "source_cwd_missing" },
+    },
+    {
+      label: "missing source with --session-only -> refused source_cwd_missing",
+      source: "missing",
+      dest: "non_git",
+      sessionOnly: true,
+      expected: { ok: false, reason: "source_cwd_missing" },
+    },
+    {
+      label: "missing dest without --session-only -> refused dest_cwd_missing",
+      source: "non_git",
+      dest: "missing",
+      sessionOnly: false,
+      expected: { ok: false, reason: "dest_cwd_missing" },
+    },
+    {
+      label: "missing dest with --session-only -> refused dest_cwd_missing",
+      source: "non_git",
+      dest: "missing",
+      sessionOnly: true,
+      expected: { ok: false, reason: "dest_cwd_missing" },
+    },
+  ])("flag matrix: $label", async ({ source, dest, sessionOnly, expected }) => {
+    const result = await runPreflightMatrix(source, dest, sessionOnly);
+    if (expected.ok) {
+      expect(result.ok).toBe(true);
+    } else {
+      expect(result).toMatchObject({ ok: false, refusal: { reason: expected.reason } });
+      if (expected.detailContains !== undefined && !result.ok) {
+        expect(result.refusal.detail).toContain(expected.detailContains);
+      }
+    }
   });
 });
 
@@ -277,9 +432,12 @@ describe("Pi moveSession orchestration with differing home paths and mid-move in
   const mocks = {
     planSession: vi.fn(),
     preflight: vi.fn(),
+    scanNestedGitRepos: vi.fn(),
+    preflightGitCarry: vi.fn(),
     carryGit: vi.fn(),
     undoGitCarry: vi.fn(),
     parkSource: vi.fn(),
+    preflightTranscriptCarry: vi.fn(),
     carryTranscript: vi.fn(),
     undoTranscriptCarry: vi.fn(),
   };
@@ -287,15 +445,24 @@ describe("Pi moveSession orchestration with differing home paths and mid-move in
   it("wires destCwd, destRoot, Pi transcript rewrite, sessionFile confirmation, and rolls back if a tool call goes in flight", async () => {
     vi.resetModules();
     vi.doMock("../../src/session/index.ts", () => ({ planSession: mocks.planSession }));
-    vi.doMock("../../src/preflight/index.ts", () => ({ preflight: mocks.preflight }));
+    vi.doMock("../../src/preflight/index.ts", () => ({
+      preflight: mocks.preflight,
+      scanNestedGitRepos: mocks.scanNestedGitRepos,
+    }));
     vi.doMock("../../src/git-carry/index.ts", () => ({
+      preflightGitCarry: mocks.preflightGitCarry,
       carryGit: mocks.carryGit,
       undoGitCarry: mocks.undoGitCarry,
       parkSource: mocks.parkSource,
     }));
     vi.doMock("../../src/transcript-carry/index.ts", async () => {
       const actual = await vi.importActual<typeof transcriptCarryModule>("../../src/transcript-carry/index.ts");
-      return { ...actual, carryTranscript: mocks.carryTranscript, undoTranscriptCarry: mocks.undoTranscriptCarry };
+      return {
+        ...actual,
+        preflightTranscriptCarry: mocks.preflightTranscriptCarry,
+        carryTranscript: mocks.carryTranscript,
+        undoTranscriptCarry: mocks.undoTranscriptCarry,
+      };
     });
 
     const { moveSession } = await import("../../src/move/index.ts");
@@ -356,6 +523,9 @@ describe("Pi moveSession orchestration with differing home paths and mid-move in
         repoRoot: destCwd,
       },
     });
+    mocks.scanNestedGitRepos.mockResolvedValue([]);
+    mocks.preflightGitCarry.mockResolvedValue({ ok: true });
+    mocks.preflightTranscriptCarry.mockResolvedValue({ ok: true, warnings: [] });
     mocks.carryGit.mockResolvedValue(carriedGit);
     mocks.carryTranscript.mockResolvedValue(carriedTranscript);
     mocks.undoGitCarry.mockResolvedValue(undefined);
@@ -520,15 +690,24 @@ describe("Pi moveSession orchestration with differing home paths and mid-move in
   it("carries immediate labels on hc run, applies deferred name after source stops, handles live name collisions, and never rolls back on label failures", async () => {
     vi.resetModules();
     vi.doMock("../../src/session/index.ts", () => ({ planSession: mocks.planSession }));
-    vi.doMock("../../src/preflight/index.ts", () => ({ preflight: mocks.preflight }));
+    vi.doMock("../../src/preflight/index.ts", () => ({
+      preflight: mocks.preflight,
+      scanNestedGitRepos: mocks.scanNestedGitRepos,
+    }));
     vi.doMock("../../src/git-carry/index.ts", () => ({
+      preflightGitCarry: mocks.preflightGitCarry,
       carryGit: mocks.carryGit,
       undoGitCarry: mocks.undoGitCarry,
       parkSource: mocks.parkSource,
     }));
     vi.doMock("../../src/transcript-carry/index.ts", async () => {
       const actual = await vi.importActual<typeof transcriptCarryModule>("../../src/transcript-carry/index.ts");
-      return { ...actual, carryTranscript: mocks.carryTranscript, undoTranscriptCarry: mocks.undoTranscriptCarry };
+      return {
+        ...actual,
+        preflightTranscriptCarry: mocks.preflightTranscriptCarry,
+        carryTranscript: mocks.carryTranscript,
+        undoTranscriptCarry: mocks.undoTranscriptCarry,
+      };
     });
 
     const { moveSession } = await import("../../src/move/index.ts");
@@ -598,6 +777,9 @@ describe("Pi moveSession orchestration with differing home paths and mid-move in
         repoRoot: destCwd,
       },
     });
+    mocks.scanNestedGitRepos.mockResolvedValue([]);
+    mocks.preflightGitCarry.mockResolvedValue({ ok: true });
+    mocks.preflightTranscriptCarry.mockResolvedValue({ ok: true, warnings: [] });
     mocks.carryGit.mockResolvedValue(carriedGit);
     mocks.carryTranscript.mockResolvedValue(carriedTranscript);
     mocks.undoGitCarry.mockResolvedValue(undefined);
@@ -739,6 +921,180 @@ describe("Pi moveSession orchestration with differing home paths and mid-move in
       expect(retried.labels?.warnings.some((w) => w.includes("failed to set label ticket"))).toBe(true);
     }
     expect(mocks.undoGitCarry).not.toHaveBeenCalled();
+
+    vi.doUnmock("../../src/session/index.ts");
+    vi.doUnmock("../../src/preflight/index.ts");
+    vi.doUnmock("../../src/git-carry/index.ts");
+    vi.doUnmock("../../src/transcript-carry/index.ts");
+  });
+
+  it("supports --session-only: skips git carry and parking, carries transcript/labels, surfaces nested-repo warnings, rolls back cleanly without git undo, and refuses Claude", async () => {
+    vi.resetModules();
+    vi.doMock("../../src/session/index.ts", () => ({ planSession: mocks.planSession }));
+    vi.doMock("../../src/preflight/index.ts", () => ({
+      preflight: mocks.preflight,
+      scanNestedGitRepos: mocks.scanNestedGitRepos,
+    }));
+    vi.doMock("../../src/git-carry/index.ts", () => ({
+      preflightGitCarry: mocks.preflightGitCarry,
+      carryGit: mocks.carryGit,
+      undoGitCarry: mocks.undoGitCarry,
+      parkSource: mocks.parkSource,
+    }));
+    vi.doMock("../../src/transcript-carry/index.ts", async () => {
+      const actual = await vi.importActual<typeof transcriptCarryModule>("../../src/transcript-carry/index.ts");
+      return {
+        ...actual,
+        preflightTranscriptCarry: mocks.preflightTranscriptCarry,
+        carryTranscript: mocks.carryTranscript,
+        undoTranscriptCarry: mocks.undoTranscriptCarry,
+      };
+    });
+
+    const { moveSession } = await import("../../src/move/index.ts");
+
+    const sourceCwd = "/Users/alice/GithubProjects/wabot-v4-master";
+    const destCwd = "/Users/bob/GithubProjects/wabot-v4-master";
+    const destPi = "/opt/homebrew/bin/pi";
+    const sourceFile = `/Users/alice/.pi/agent/sessions/${encodePiSessionDir(sourceCwd)}/2026-12-09_${ID}.jsonl`;
+    const destFile = `/Users/bob/.pi/agent/sessions/${encodePiSessionDir(destCwd)}/2026-12-09_${ID}.jsonl`;
+
+    const confirmResumed = vi.fn().mockResolvedValue({ ok: true });
+    const checkSourceIdle = vi.fn().mockResolvedValue({ ok: true });
+    const adapter = { agent: "pi", confirmResumed, checkSourceIdle } as unknown as AgentAdapter;
+
+    const plan: SessionPlan = {
+      terminal: "t1b",
+      source: "fa-mac-mini",
+      machine: "local",
+      cwd: sourceCwd,
+      session: { id: ID, configDir: "/Users/alice/.pi/agent", version: "1.8.0" },
+      transcript: { file: sourceFile },
+      resume: { argv: ["pi", "--session", ID] },
+      relocate: false,
+      adapter,
+      agent: "pi",
+      sourceHome: "/Users/alice",
+      labels: {
+        carry: { owner: "firdaus", "teleport.from": "fa-mac-mini/t1b" },
+        deferred: { name: "wabot-root" },
+        dropped: [],
+      },
+    };
+    const carriedTranscript = {
+      sourceMachine: "fa-mac-mini",
+      machine: "local",
+      destConfigDir: "/Users/bob/.pi/agent",
+      written: [destFile],
+      replaced: [],
+      destHomeCount: 0,
+    };
+
+    for (const fn of Object.values(mocks)) fn.mockReset();
+    mocks.planSession.mockResolvedValue({ ok: true, plan });
+    mocks.preflight.mockResolvedValue({
+      ok: true,
+      destination: {
+        home: "/Users/bob",
+        configDir: "/Users/bob/.pi/agent",
+        version: "1.8.0",
+        executable: destPi,
+        cwd: destCwd,
+      },
+    });
+    mocks.preflightTranscriptCarry.mockResolvedValue({ ok: true, warnings: [] });
+    mocks.scanNestedGitRepos.mockResolvedValue([
+      "nested git repo wabot-v4 on fa-mac-mini has uncommitted changes (will NOT be carried by --session-only)",
+    ]);
+    mocks.carryTranscript.mockResolvedValue(carriedTranscript);
+    mocks.undoTranscriptCarry.mockResolvedValue(undefined);
+
+    const hc = {
+      terminal: vi.fn((address: string) =>
+        Promise.resolve(
+          address === "fa-mac-mini/t1b"
+            ? { address, state: "live", status: { state: "idle", app: "pi" } }
+            : {
+                address,
+                argv: [destPi, "--session", ID],
+                cwd: destCwd,
+                state: "live",
+                status: { state: "idle", app: "pi" },
+                foreground: { argv: ["pi"], cwd: destCwd, pid: 70 },
+              },
+        ),
+      ),
+      run: vi.fn().mockResolvedValue("t42"),
+      wait: vi.fn().mockResolvedValue({ kind: "stopped", status: "idle" }),
+      kill: vi.fn().mockResolvedValue({ address: "fa-mac-mini/t1b", state: "finished" }),
+      list: vi.fn().mockResolvedValue([]),
+      label: vi.fn().mockResolvedValue(undefined),
+      exec: vi.fn(),
+    };
+
+    // 1. Happy path: skips git preflight, git carry, and source parking; carries transcript & labels; reports warnings.
+    const moved = await moveSession(
+      { terminal: "fa-mac-mini/t1b", machine: "local", timeoutSeconds: 120, sessionOnly: true },
+      { hc: hc as unknown as Hc, run: vi.fn(), home: "/Users/bob" },
+    );
+    expect(moved).toEqual({
+      status: "moved",
+      plan,
+      destination: "t42",
+      sessionOnly: true,
+      warnings: [
+        "nested git repo wabot-v4 on fa-mac-mini has uncommitted changes (will NOT be carried by --session-only)",
+      ],
+      labels: {
+        applied: { name: "wabot-root", owner: "firdaus", "teleport.from": "fa-mac-mini/t1b" },
+        warnings: [],
+      },
+    });
+    expect(mocks.preflightGitCarry).not.toHaveBeenCalled();
+    expect(mocks.carryGit).not.toHaveBeenCalled();
+    expect(mocks.parkSource).not.toHaveBeenCalled();
+    expect(mocks.carryTranscript).toHaveBeenCalledTimes(1);
+    expect(hc.kill).toHaveBeenCalledWith("fa-mac-mini/t1b");
+    expect(hc.label).toHaveBeenCalledWith("t42", { name: "wabot-root" });
+
+    // 2. Rollback in session-only mode: kills destination terminal & undoes transcript, NEVER calls undoGitCarry or parkSource.
+    hc.kill.mockClear();
+    mocks.undoTranscriptCarry.mockClear();
+    mocks.undoGitCarry.mockClear();
+    checkSourceIdle.mockResolvedValueOnce({
+      ok: false,
+      refusal: { reason: "tool_call_in_flight", detail: "bash (c1) in flight" },
+    });
+
+    const rolled = await moveSession(
+      { terminal: "fa-mac-mini/t1b", machine: "local", timeoutSeconds: 120, sessionOnly: true },
+      { hc: hc as unknown as Hc, run: vi.fn(), home: "/Users/bob" },
+    );
+    expect(rolled).toEqual({
+      status: "rolled_back",
+      reason: "tool_call_in_flight",
+      detail: "bash (c1) in flight",
+    });
+    expect(hc.kill).toHaveBeenCalledWith("t42");
+    expect(hc.kill).not.toHaveBeenCalledWith("fa-mac-mini/t1b");
+    expect(mocks.undoTranscriptCarry).toHaveBeenCalledWith(carriedTranscript, expect.anything());
+    expect(mocks.undoGitCarry).not.toHaveBeenCalled();
+    expect(mocks.parkSource).not.toHaveBeenCalled();
+
+    // 3. Claude terminal with --session-only refuses session_only_unsupported before preflight or any mutation.
+    mocks.preflight.mockClear();
+    const claudePlan: SessionPlan = { ...plan };
+    delete claudePlan.agent;
+    mocks.planSession.mockResolvedValueOnce({ ok: true, plan: claudePlan });
+    const claudeRefused = await moveSession(
+      { terminal: "t6c", machine: "fa-mac-mini", timeoutSeconds: 120, sessionOnly: true },
+      { hc: hc as unknown as Hc, run: vi.fn(), home: "/Users/bob" },
+    );
+    expect(claudeRefused).toMatchObject({
+      status: "refused",
+      refusal: { reason: "session_only_unsupported" },
+    });
+    expect(mocks.preflight).not.toHaveBeenCalled();
 
     vi.doUnmock("../../src/session/index.ts");
     vi.doUnmock("../../src/preflight/index.ts");

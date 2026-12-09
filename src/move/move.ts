@@ -1,14 +1,26 @@
 import { posix } from "node:path";
-import { carryGit, parkSource, undoGitCarry } from "../git-carry/index.ts";
+import { carryGit, parkSource, preflightGitCarry, undoGitCarry, type GitCarryRefusal } from "../git-carry/index.ts";
 import { HcError, type Hc, type HcTerminal, type HcWaitOutcome } from "../platform/hc.ts";
 import { HcMachine, MachineError } from "../platform/machine.ts";
 import type { Runner } from "../platform/process.ts";
 import type { RemoteRun } from "../session/agent-adapter.ts";
-import { planSession, type SessionPlan } from "../session/index.ts";
+import { planSession, type SessionPlan, type SessionRefusal } from "../session/index.ts";
 import { resolvePiExecutable } from "../session/pi-adapter.ts";
 import { rewritePiSessionPath, rewritePiTranscript } from "../session/pi-transcript.ts";
-import { preflight } from "../preflight/index.ts";
-import { carryTranscript, TranscriptCarryError, TranscriptPutBackError, undoTranscriptCarry } from "../transcript-carry/index.ts";
+import {
+  preflight,
+  scanNestedGitRepos,
+  type PreflightDestination,
+  type PreflightRefusalReason,
+} from "../preflight/index.ts";
+import {
+  carryTranscript,
+  preflightTranscriptCarry,
+  TranscriptCarryError,
+  TranscriptPutBackError,
+  undoTranscriptCarry,
+  type TranscriptPreflightRefusalReason,
+} from "../transcript-carry/index.ts";
 
 type Carried = Extract<Awaited<ReturnType<typeof carryGit>>, { status: "carried" | "failed" }>;
 type TranscriptCarried = Awaited<ReturnType<typeof carryTranscript>>;
@@ -32,9 +44,53 @@ export type LabelCarryReport = {
   warnings: readonly string[];
 };
 
+export type PiPreMutationRefusalReason =
+  | Exclude<SessionRefusal["reason"], "config_dir_unknown">
+  | PreflightRefusalReason
+  | GitCarryRefusal
+  | TranscriptPreflightRefusalReason
+  | "session_only_unsupported";
+
+export type MoveRequest = {
+  terminal: string;
+  machine: string;
+  timeoutSeconds: number;
+  sessionOnly?: boolean;
+};
+
+export type DryRunRequest = {
+  terminal: string;
+  machine: string;
+  sessionOnly?: boolean;
+};
+
+export type DryRunOutcome =
+  | { ok: true; plan: SessionPlan; sessionOnly: boolean; warnings: readonly string[] }
+  | { ok: false; refusal: Reason };
+
 export type MoveOutcome =
   /** The destination runs the session and the source is stopped; `parked` says whether the source checkout was reset. */
-  | { status: "moved"; plan: SessionPlan; destination: string; parked: Parked; relocated?: undefined; labels?: LabelCarryReport }
+  | {
+      status: "moved";
+      plan: SessionPlan;
+      destination: string;
+      parked: Parked;
+      relocated?: undefined;
+      sessionOnly?: undefined;
+      labels?: LabelCarryReport;
+      warnings?: readonly string[];
+    }
+  /** A `--session-only` Pi move: only the transcript moved; git carry and source parking were skipped. */
+  | {
+      status: "moved";
+      plan: SessionPlan;
+      destination: string;
+      sessionOnly: true;
+      warnings: readonly string[];
+      relocated?: undefined;
+      parked?: undefined;
+      labels?: LabelCarryReport;
+    }
   /**
    * A session on a disk both machines share was stopped on the source and resumed on the destination. `forget` is
    * `done` when the core's herdr-wake record was removed, `failed` (with `forgetDetail`) when removing it did not
@@ -47,6 +103,8 @@ export type MoveOutcome =
       destination: string;
       forget: Forget;
       forgetDetail?: string;
+      sessionOnly?: true;
+      warnings?: readonly string[];
       labels?: LabelCarryReport;
     }
   /** A relocation could not stop the source terminal, so nothing was resumed elsewhere. */
@@ -81,33 +139,227 @@ class DidNotComeUp extends Error {
 }
 
 /** What the move has written on the destination so far, which a rollback takes back. */
-type Written = { git: Carried; transcript?: TranscriptCarried; address?: string };
+type Written = { git?: Carried; transcript?: TranscriptCarried; address?: string };
+
+type PreparedMove =
+  | {
+      ok: true;
+      plan: SessionPlan;
+      destination?: PreflightDestination;
+      sourceHome?: string;
+      destCwd?: string;
+      destRoot?: string;
+      sessionOnly: boolean;
+      warnings: string[];
+    }
+  | { ok: false; refusal: Reason };
 
 /**
- * Moves the planned session: checks everything, then carries git and the transcript, resumes the session on the
- * destination and waits until it is idle there, confirms the destination registry names the session, then stops the
- * source terminal and parks the source checkout. A refusal before the first write changes nothing. A destination
- * that does not come up, or a step failing after the first write, is rolled back (destination terminal, transcript,
- * git) and never touches the source; so does a source that, read again right before it is stopped, is no longer idle.
- * Two machines that share the session's disk take a different path: the same checks, then the source is stopped
- * and the session resumed on the destination (see `relocateSession`). Throws only for a failure before the first write.
+ * Shared strictly read-only preparation pipeline used by both `dryRunSession` and `moveSession`.
+ * For Pi sessions, every pre-mutation refusal (planning, cwd/git matrix, destination executable/version/profile,
+ * git pre-carry checks when not session-only, transcript pre-carry checks, and non-fatal warnings) runs here so
+ * `--dry-run` and real moves stay in lockstep. Claude dry-run preserves upstream plan-only behavior unless
+ * `--session-only` is passed (which is refused identically in both modes).
  */
-export async function moveSession(
-  request: { terminal: string; machine: string; timeoutSeconds: number },
+async function prepareMove(
+  request: { terminal: string; machine: string; sessionOnly?: boolean },
   deps: MoveDeps,
-): Promise<MoveOutcome> {
+  mode: "dry-run" | "move",
+): Promise<PreparedMove> {
   const { terminal, machine } = request;
+  const sessionOnly = request.sessionOnly === true;
   const planned = await planSession({ terminal, machine }, { hc: deps.hc, home: deps.home });
-  if (!planned.ok) return { status: "refused", refusal: planned.refusal };
+  if (!planned.ok) return { ok: false, refusal: planned.refusal };
   const { plan } = planned;
-  const checked = await preflight({ plan, machine }, { hc: deps.hc, run: deps.run, adapter: plan.adapter });
-  if (!checked.ok) return { status: "refused", refusal: checked.refusal };
-  if (plan.relocate) return relocateSession(plan, checked.destination, request.timeoutSeconds, deps);
+
+  if (sessionOnly && plan.agent !== "pi") {
+    return {
+      ok: false,
+      refusal: {
+        reason: "session_only_unsupported",
+        detail: "--session-only is only supported for Pi sessions; omit --session-only for Claude sessions",
+      },
+    };
+  }
+
+  if (plan.agent !== "pi" && mode === "dry-run") {
+    return { ok: true, plan, sessionOnly: false, warnings: [] };
+  }
+
+  const checked = await preflight(
+    { plan, machine, ...(sessionOnly ? { sessionOnly } : {}) },
+    { hc: deps.hc, run: deps.run, adapter: plan.adapter },
+  );
+  if (!checked.ok) return { ok: false, refusal: checked.refusal };
+
+  if (plan.agent !== "pi") {
+    return { ok: true, plan, destination: checked.destination, sessionOnly: false, warnings: [] };
+  }
 
   const source = remoteSource(plan);
-  const sourceHome = source === undefined ? deps.home : await new HcMachine(source, deps.hc).home();
-  const destCwd = plan.agent === "pi" ? (checked.destination.cwd ?? plan.cwd) : plan.cwd;
-  const destRoot = plan.agent === "pi" ? checked.destination.repoRoot : undefined;
+  const sourceHome = plan.sourceHome ?? (source === undefined ? deps.home : await new HcMachine(source, deps.hc).home());
+  const destCwd = checked.destination.cwd ?? plan.cwd;
+  const destRoot = checked.destination.repoRoot;
+  const destTranscriptFile = rewritePiSessionPath(
+    plan.transcript.file,
+    plan.session.configDir,
+    checked.destination.configDir,
+    plan.cwd,
+    sourceHome,
+    checked.destination.home,
+  );
+  const warnings: string[] = [];
+
+  if (!plan.relocate && !sessionOnly) {
+    const gitCheck = await preflightGitCarry(
+      {
+        cwd: plan.cwd,
+        ...(destCwd === plan.cwd ? {} : { destCwd }),
+        ...(destRoot === undefined ? {} : { destRoot }),
+        machine,
+        ...(source === undefined ? {} : { source }),
+        id: plan.session.id,
+      },
+      { hc: deps.hc, run: deps.run },
+    );
+    if (!gitCheck.ok) {
+      return {
+        ok: false,
+        refusal: { reason: gitCheck.reason, detail: GIT_REFUSALS[gitCheck.reason] ?? gitCheck.reason },
+      };
+    }
+  }
+
+  if (!plan.relocate) {
+    const transcriptCheck = await preflightTranscriptCarry(
+      {
+        machine,
+        ...(source === undefined ? {} : { sourceMachine: source }),
+        transcript: plan.transcript,
+        sourceConfigDir: plan.session.configDir,
+        sourceHome,
+        destConfigDir: checked.destination.configDir,
+        destHome: checked.destination.home,
+        rewrite: rewritePiTranscript,
+        destPathFor: (sourcePath: string) =>
+          rewritePiSessionPath(sourcePath, plan.session.configDir, checked.destination.configDir, plan.cwd, sourceHome, checked.destination.home),
+      },
+      { hc: deps.hc },
+    );
+    if (!transcriptCheck.ok) return { ok: false, refusal: transcriptCheck.refusal };
+    warnings.push(...transcriptCheck.warnings);
+  }
+
+  if (mode === "dry-run" && plan.labels?.deferred["name"] !== undefined) {
+    const nameValue = plan.labels.deferred["name"];
+    const conflict = await findLiveNameCollision(deps.hc, machine, "", plan.terminal, nameValue);
+    if (conflict !== undefined) {
+      warnings.push(`label name=${nameValue} collides with live terminal ${conflict} on ${machine} and will be skipped`);
+    }
+  }
+
+  if (sessionOnly) {
+    warnings.push(...(await scanNestedGitRepos(plan.cwd, source, { hc: deps.hc, run: deps.run })));
+  }
+
+  const outputPlan: SessionPlan =
+    mode === "dry-run"
+      ? {
+          ...plan,
+          sourceHome,
+          destination: {
+            home: checked.destination.home,
+            cwd: destCwd,
+            configDir: checked.destination.configDir,
+            transcriptFile: destTranscriptFile,
+            ...(checked.destination.executable === undefined ? {} : { executable: checked.destination.executable }),
+          },
+        }
+      : plan;
+
+  return {
+    ok: true,
+    plan: outputPlan,
+    destination: checked.destination,
+    sourceHome,
+    destCwd,
+    ...(destRoot === undefined ? {} : { destRoot }),
+    sessionOnly,
+    warnings,
+  };
+}
+
+/** Runs all read-only planning, preflight, and warning checks without writing, pushing, starting, or stopping anything. */
+export async function dryRunSession(request: DryRunRequest, deps: MoveDeps): Promise<DryRunOutcome> {
+  const ready = await prepareMove(request, deps, "dry-run");
+  if (!ready.ok) return ready;
+  return { ok: true, plan: ready.plan, sessionOnly: ready.sessionOnly, warnings: ready.warnings };
+}
+
+/**
+ * Moves the planned session: checks everything, then carries git (unless `--session-only`) and the transcript,
+ * resumes the session on the destination and waits until it is idle there, confirms the destination registry names
+ * the session, then stops the source terminal and parks the source checkout (skipped in `--session-only`). A refusal
+ * before the first write changes nothing. A destination that does not come up, or a step failing after the first
+ * write, is rolled back (destination terminal, transcript, and git when carried) and never touches the source; so
+ * does a source that, read again right before it is stopped, is no longer idle. Two machines that share the
+ * session's disk take a different path: the same checks, then the source is stopped and the session resumed on the
+ * destination (see `relocateSession`). Throws only for a failure before the first write.
+ */
+export async function moveSession(request: MoveRequest, deps: MoveDeps): Promise<MoveOutcome> {
+  const { terminal, machine } = request;
+  const ready = await prepareMove(request, deps, "move");
+  if (!ready.ok) return { status: "refused", refusal: ready.refusal };
+  const { plan, sessionOnly, warnings } = ready;
+  const destInfo = ready.destination;
+  if (destInfo === undefined) {
+    throw new Error("preflight destination missing after move preparation");
+  }
+  if (plan.relocate) {
+    return relocateSession(plan, destInfo, request.timeoutSeconds, deps, { sessionOnly, warnings });
+  }
+
+  const source = remoteSource(plan);
+  const sourceHome =
+    ready.sourceHome ?? (source === undefined ? deps.home : await new HcMachine(source, deps.hc).home());
+  const destCwd = ready.destCwd ?? (plan.agent === "pi" ? (destInfo.cwd ?? plan.cwd) : plan.cwd);
+  const destRoot = ready.destRoot ?? (plan.agent === "pi" ? destInfo.repoRoot : undefined);
+
+  if (sessionOnly) {
+    const written: Written = {};
+    let resumed: ResumedTerminal;
+    try {
+      resumed = await comeUp(plan, { dest: destInfo, destCwd, sourceHome }, request.timeoutSeconds, written, deps);
+      await requireSourceIdle(plan, deps.hc);
+    } catch (error) {
+      return rollBack(written, error, deps);
+    }
+    const { address: destination } = resumed;
+    try {
+      await deps.hc.kill(terminal);
+    } catch (error) {
+      return { status: "source_running", destination, detail: messageOf(error) };
+    }
+    const postStopLabels = { ...resumed.pendingLabels, ...(plan.labels?.deferred ?? {}) };
+    const labels = await applyPostStopLabels(
+      destination,
+      plan.machine,
+      plan.terminal,
+      postStopLabels,
+      resumed.appliedLabels,
+      resumed.labelWarnings,
+      deps.hc,
+    );
+    return {
+      status: "moved",
+      plan,
+      destination,
+      sessionOnly: true,
+      warnings,
+      ...(labels === undefined ? {} : { labels }),
+    };
+  }
+
   const git = await carryGit(
     {
       cwd: plan.cwd,
@@ -129,7 +381,7 @@ export async function moveSession(
   }
   let resumed: ResumedTerminal;
   try {
-    resumed = await comeUp(plan, { dest: checked.destination, destCwd, sourceHome }, request.timeoutSeconds, written, deps);
+    resumed = await comeUp(plan, { dest: destInfo, destCwd, sourceHome }, request.timeoutSeconds, written, deps);
     await requireSourceIdle(plan, deps.hc);
   } catch (error) {
     return rollBack(written, error, deps);
@@ -157,6 +409,7 @@ export async function moveSession(
     destination,
     parked: await park(git, deps),
     ...(labels === undefined ? {} : { labels }),
+    ...(warnings.length === 0 ? {} : { warnings }),
   };
 }
 
@@ -170,6 +423,7 @@ async function relocateSession(
   dest: { executable?: string },
   timeoutSeconds: number,
   deps: MoveDeps,
+  options: { sessionOnly: boolean; warnings: readonly string[] },
 ): Promise<MoveOutcome> {
   try {
     await requireSourceIdle(plan, deps.hc);
@@ -218,6 +472,7 @@ async function relocateSession(
       relocated: true,
       destination: resumed.address,
       ...forgot,
+      ...(options.sessionOnly ? { sessionOnly: true as const, warnings: options.warnings } : options.warnings.length === 0 ? {} : { warnings: options.warnings }),
       ...(labels === undefined ? {} : { labels }),
     };
   } catch (error) {
@@ -630,9 +885,12 @@ async function rollBack(written: Written, cause: unknown, deps: MoveDeps): Promi
       undoTranscriptCarry(transcript, { hc: deps.hc }),
     );
   }
-  await attempt(`refs ${written.git.refs.join(", ")} and the carried checkout on ${written.git.machine}`, () =>
-    undoGitCarry(written.git, { hc: deps.hc }),
-  );
+  if (written.git !== undefined) {
+    const carriedGit = written.git;
+    await attempt(`refs ${carriedGit.refs.join(", ")} and the carried checkout on ${carriedGit.machine}`, () =>
+      undoGitCarry(carriedGit, { hc: deps.hc }),
+    );
+  }
 
   if (cause instanceof TranscriptPutBackError) left.splice(transcriptLeftAt, 0, ...cause.left);
   const reason = describe(cause instanceof TranscriptPutBackError ? cause.cause : cause);

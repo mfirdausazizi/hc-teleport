@@ -25,7 +25,14 @@ export function sourceAddress(env: Env): SourceAddress {
   return { ok: true, source: `${session}/${id}`, hcSession: session };
 }
 
-export type StartRequest = { source: string; hcSession?: string; machine: string; waitSeconds: number; timeoutSeconds: number };
+export type StartRequest = {
+  source: string;
+  hcSession?: string;
+  machine: string;
+  waitSeconds: number;
+  timeoutSeconds: number;
+  sessionOnly?: boolean;
+};
 
 export type StartDeps = {
   hc: StarterHc;
@@ -75,6 +82,7 @@ export async function startDetached(request: StartRequest, deps: StartDeps): Pro
     "--wait", String(request.waitSeconds),
     "--timeout", String(request.timeoutSeconds),
     "--started-at", String(startedAt),
+    ...(request.sessionOnly === true ? ["--session-only"] : []),
   ];
   const name = runnerName(planned.session);
   let runner: string;
@@ -101,7 +109,8 @@ export type RunDeps = {
   start: RunStart;
   /** The runner's own terminal address, recorded in every write. */
   runner?: string;
-  move: (request: { terminal: string; machine: string; timeoutSeconds: number }) => Promise<MoveOutcome>;
+  sessionOnly?: boolean;
+  move: (request: { terminal: string; machine: string; timeoutSeconds: number; sessionOnly?: boolean }) => Promise<MoveOutcome>;
   now: () => number;
 };
 
@@ -134,7 +143,12 @@ async function drive(path: string, state: DetachedState, deps: RunDeps): Promise
     const waited = await waitForIdle(state, deadline, deps);
     if (waited !== undefined) return waited;
     await writeState(path, { ...state, phase: "moving" });
-    const outcome = await deps.move({ terminal: state.source, machine: state.machine, timeoutSeconds: state.timeoutSeconds });
+    const outcome = await deps.move({
+      terminal: state.source,
+      machine: state.machine,
+      timeoutSeconds: state.timeoutSeconds,
+      ...(deps.sessionOnly === true ? { sessionOnly: true } : {}),
+    });
     if (!worksAgain(outcome)) return describe(outcome);
     await writeState(path, { ...state, phase: "waiting" });
   }

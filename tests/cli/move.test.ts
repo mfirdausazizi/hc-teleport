@@ -335,3 +335,45 @@ describe("reports carried labels and non-fatal label warnings on moved outcomes"
     expect(jsonRun.stderr).toContain("warning: skipped label name=worker-1");
   });
 });
+
+describe("session-only moves from the command line", () => {
+  it("forwards --session-only to moveSession and outputs sessionOnly: true and warnings in --json and text", async () => {
+    const warnings = [
+      "nested git repo wabot-v4 on dev-home has uncommitted changes (will NOT be carried by --session-only)",
+    ];
+    outcomes({
+      status: "moved",
+      plan,
+      destination: "dev-home/t7",
+      sessionOnly: true,
+      warnings,
+      labels: { applied: { owner: "firdaus", "teleport.from": "local/t6c" }, warnings: [] },
+    });
+
+    const jsonRun = await cli("t6c", "dev-home", "--session-only", "--json");
+    expect(jsonRun.code).toBe(0);
+    expect(moveSession).toHaveBeenCalledWith(
+      { terminal: "t6c", machine: "dev-home", timeoutSeconds: 120, sessionOnly: true },
+      expect.anything(),
+    );
+    expect(JSON.parse(jsonRun.stdout)).toEqual({
+      moved: {
+        terminal: "t6c",
+        machine: "dev-home",
+        session: SESSION_ID,
+        destination: "dev-home/t7",
+        sessionOnly: true,
+        warnings,
+        labels: { applied: { owner: "firdaus", "teleport.from": "local/t6c" }, warnings: [] },
+      },
+    });
+    expect(jsonRun.stderr).toContain("git and working-tree files were NOT carried");
+    expect(jsonRun.stderr).toContain("nested git repo wabot-v4");
+
+    const textRun = await cli("t6c", "dev-home", "--session-only");
+    expect(textRun.code).toBe(0);
+    expect(textRun.stdout).toContain("session-only");
+    expect(textRun.stderr).toContain("source files stay untouched");
+    expect(textRun.stderr).toContain("warning: nested git repo wabot-v4");
+  });
+});

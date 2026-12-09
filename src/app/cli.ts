@@ -8,7 +8,7 @@ import { InputEnded, LOCAL, renderDoctor, runDoctor, runInit } from "./init.ts";
 import { detachedMoves, runDetached, sourceAddress, startDetached, type MoveRow, type RunStart } from "../detach/detach.ts";
 import { stateDir, statePath } from "../detach/state.ts";
 import { Hc, HcError } from "../platform/hc.ts";
-import { moveSession, type LabelCarryReport, type MoveOutcome } from "../move/index.ts";
+import { dryRunSession, moveSession, type LabelCarryReport, type MoveOutcome } from "../move/index.ts";
 import { shellQuote } from "../move/move.ts";
 import { MachineError } from "../platform/machine.ts";
 import { ProcessError, processRunner } from "../platform/process.ts";
@@ -17,12 +17,13 @@ import { planSession, type LabelPlan, type SessionPlan } from "../session/index.
 const EXIT = { ok: 0, failed: 1, usage: 2, refused: 3, rolledBack: 4 } as const;
 
 const USAGE = [
-  "usage: hc-teleport <terminal> <machine> [--dry-run] [--timeout <seconds>] [--json]",
-  "       hc-teleport <machine> --detach [--wait <seconds>] [--timeout <seconds>] [--json]",
+  "usage: hc-teleport <terminal> <machine> [--dry-run] [--session-only] [--timeout <seconds>] [--json]",
+  "       hc-teleport <machine> --detach [--session-only] [--wait <seconds>] [--timeout <seconds>] [--json]",
   "       hc-teleport status [--json]",
   "       hc-teleport init",
   "       hc-teleport doctor [--json]",
   "  <terminal> is tN on the Mac or <machine>/tN on an hc machine; <machine> is an hc machine, or local for the Mac",
+  "  --session-only moves only the Pi session when cwd is a non-git folder on both sides (working files are NOT carried)",
   "  --detach, from inside a session, starts a terminal that waits for the session to be idle, moves it and reports in status",
   "  init asks which machines may receive a session and stores the answer; doctor checks those machines",
 ].join("\n");
@@ -34,13 +35,16 @@ const DEFAULT_WAIT_S = 300;
 const MIN_WAIT_S = 1;
 const MAX_WAIT_S = 3600;
 
-function piSteps(plan: SessionPlan): readonly string[] {
+function piSteps(plan: SessionPlan, sessionOnly: boolean): readonly string[] {
   const hasDeferredName = plan.labels?.deferred["name"] !== undefined;
   const hasCarryLabels = Object.keys(plan.labels?.carry ?? {}).length > 0;
   const labelNote = hasCarryLabels ? "; carry user labels" : "";
+  const preflightStep = sessionOnly
+    ? "preflight (verify non-git cwd on both sides, resolve absolute pi path & version, ~/.pi/agent)"
+    : "preflight (check git repo, resolve absolute pi path & version, ~/.pi/agent)";
   if (plan.relocate) {
     return [
-      "preflight (check git repo, resolve absolute pi path & version, ~/.pi/agent)",
+      preflightStep,
       "verify source idle and no tool calls in flight",
       "stop source terminal",
       `resume in new hc terminal (--keep${labelNote})`,
@@ -53,8 +57,20 @@ function piSteps(plan: SessionPlan): readonly string[] {
     plan.destination !== undefined && plan.sourceHome !== undefined && plan.destination.home !== plan.sourceHome
       ? ` (rewrite header cwd & encoded dir: ${plan.sourceHome} -> ${plan.destination.home})`
       : "";
+  if (sessionOnly) {
+    return [
+      preflightStep,
+      `carry Pi session JSONL${rewriteNote}; credentials (auth.json, keys, tokens) are never copied; git and working-tree files will NOT be carried`,
+      `resume in new hc terminal (--keep${labelNote})`,
+      "wait until idle and confirm resumed session",
+      "verify source still idle and no tool calls in flight",
+      hasDeferredName
+        ? "stop source terminal and apply deferred name label (source working files stay untouched)"
+        : "stop source terminal (source working files stay untouched)",
+    ];
+  }
   return [
-    "preflight (check git repo, resolve absolute pi path & version, ~/.pi/agent)",
+    preflightStep,
     "carry git commits, staged, unstaged, untracked via refs/hc-teleport/<id>/*",
     `carry Pi session JSONL${rewriteNote}; credentials (auth.json, keys, tokens) are never copied`,
     `resume in new hc terminal (--keep${labelNote})`,
@@ -84,9 +100,14 @@ function renderLabelLines(labels: LabelPlan | undefined): string[] {
   return lines;
 }
 
-function renderPlan(plan: SessionPlan): string {
+type PlanDisplayMeta = { sessionOnly: boolean; warnings: readonly string[] };
+
+function renderPlan(plan: SessionPlan, meta: PlanDisplayMeta): string {
   if (plan.agent === "pi") {
     const version = plan.session.version === undefined ? "" : ` (Pi ${plan.session.version})`;
+    const modeLines = meta.sessionOnly
+      ? ["mode        session-only (WARNING: git and working-tree state will NOT be carried; source files stay untouched)"]
+      : [];
     const destLines =
       plan.destination === undefined
         ? []
@@ -94,9 +115,12 @@ function renderPlan(plan: SessionPlan): string {
             `dest cwd    ${plan.destination.cwd}`,
             `dest file   ${plan.destination.transcriptFile}`,
           ];
+    const warningLines =
+      meta.warnings.length === 0 ? [] : ["warnings", ...meta.warnings.map((warning) => `  - ${warning}`)];
     const resumeArgv = piPlannedResumeArgv(plan);
     return [
       `agent       pi`,
+      ...modeLines,
       `terminal    ${plan.terminal}`,
       `source      ${plan.source ?? "local"}`,
       `machine     ${plan.machine}`,
@@ -109,8 +133,9 @@ function renderPlan(plan: SessionPlan): string {
       ...renderLabelLines(plan.labels),
       `resume      ${resumeArgv.map(shellQuote).join(" ")}`,
       `relocate    ${String(plan.relocate)}`,
+      ...warningLines,
       `steps`,
-      ...piSteps(plan).map((step, index) => `  ${String(index + 1)}. ${step}`),
+      ...piSteps(plan, meta.sessionOnly).map((step, index) => `  ${String(index + 1)}. ${step}`),
     ].join("\n");
   }
   const version = plan.session.version === undefined ? "" : ` (Claude Code ${plan.session.version})`;
@@ -129,7 +154,7 @@ function renderPlan(plan: SessionPlan): string {
   ].join("\n");
 }
 
-function jsonPlan(plan: SessionPlan): unknown {
+function jsonPlan(plan: SessionPlan, meta: PlanDisplayMeta): unknown {
   const base = {
     terminal: plan.terminal,
     // A session on the Mac prints as it always has; only another source is named.
@@ -147,9 +172,11 @@ function jsonPlan(plan: SessionPlan): unknown {
     ...base,
     resume: { argv: piPlannedResumeArgv(plan) },
     agent: "pi",
+    ...(meta.sessionOnly ? { sessionOnly: true } : {}),
     credentialsCopied: false,
     ...(plan.destination === undefined ? {} : { destination: plan.destination }),
-    steps: piSteps(plan),
+    ...(meta.sessionOnly || meta.warnings.length > 0 ? { warnings: [...meta.warnings] } : {}),
+    steps: piSteps(plan, meta.sessionOnly),
   };
 }
 
@@ -197,12 +224,31 @@ function reportLabelSummary(labels: LabelCarryReport | undefined): void {
   }
 }
 
+function reportWarnings(warnings: readonly string[] | undefined): void {
+  if (warnings === undefined) return;
+  for (const warning of warnings) {
+    process.stderr.write(`hc-teleport: warning: ${warning}\n`);
+  }
+}
+
 function reportMoved(outcome: Extract<MoveOutcome, { status: "moved" }>, json: boolean): number {
   if (outcome.relocated === true) return reportRelocated(outcome, json);
-  const { plan, destination, parked, labels } = outcome;
+  if (outcome.sessionOnly === true) {
+    const { plan, destination, warnings, labels } = outcome;
+    process.stdout.write(
+      json
+        ? `${JSON.stringify({ moved: { terminal: plan.terminal, machine: plan.machine, session: plan.session.id, destination, sessionOnly: true, warnings, ...(labels === undefined ? {} : { labels }) } })}\n`
+        : `moved ${plan.terminal} to ${destination} (session ${plan.session.id}, session-only); source terminal stopped\n`,
+    );
+    process.stderr.write("hc-teleport: session-only move: git and working-tree files were NOT carried; source files stay untouched\n");
+    reportWarnings(warnings);
+    reportLabelSummary(labels);
+    return EXIT.ok;
+  }
+  const { plan, destination, parked, labels, warnings } = outcome;
   process.stdout.write(
     json
-      ? `${JSON.stringify({ moved: { terminal: plan.terminal, machine: plan.machine, session: plan.session.id, destination, parked, ...(labels === undefined ? {} : { labels }) } })}\n`
+      ? `${JSON.stringify({ moved: { terminal: plan.terminal, machine: plan.machine, session: plan.session.id, destination, parked, ...(warnings !== undefined && warnings.length > 0 ? { warnings } : {}), ...(labels === undefined ? {} : { labels }) } })}\n`
       : `moved ${plan.terminal} to ${destination} (session ${plan.session.id}); source terminal stopped\n`,
   );
   process.stderr.write(
@@ -210,6 +256,7 @@ function reportMoved(outcome: Extract<MoveOutcome, { status: "moved" }>, json: b
       ? `hc-teleport: source checkout parked under refs/hc-teleport/${plan.session.id}/\n`
       : `hc-teleport: source checkout not parked: ${parked.reason}\n`,
   );
+  reportWarnings(warnings);
   reportLabelSummary(labels);
   return EXIT.ok;
 }
@@ -256,17 +303,18 @@ function report(outcome: MoveOutcome, json: boolean): number {
 }
 
 function reportRelocated(outcome: Extract<MoveOutcome, { relocated: true }>, json: boolean): number {
-  const { plan, destination, forget, forgetDetail, labels } = outcome;
+  const { plan, destination, forget, forgetDetail, labels, sessionOnly, warnings } = outcome;
   process.stdout.write(
     json
-      ? `${JSON.stringify({ moved: { terminal: plan.terminal, machine: plan.machine, session: plan.session.id, destination, relocated: true, forget, ...(labels === undefined ? {} : { labels }) } })}\n`
-      : `moved ${plan.terminal} to ${destination} (session ${plan.session.id}); source terminal stopped\n`,
+      ? `${JSON.stringify({ moved: { terminal: plan.terminal, machine: plan.machine, session: plan.session.id, destination, relocated: true, forget, ...(sessionOnly === true ? { sessionOnly: true, warnings: warnings ?? [] } : warnings !== undefined && warnings.length > 0 ? { warnings } : {}), ...(labels === undefined ? {} : { labels }) } })}\n`
+      : `moved ${plan.terminal} to ${destination} (session ${plan.session.id}${sessionOnly === true ? ", session-only" : ""}); source terminal stopped\n`,
   );
   if (forget === "failed") {
     process.stderr.write(
       `hc-teleport: the herdr-wake record was not forgotten (${forgetDetail ?? "unknown"}): the session may be resumed twice after a reboot; run herdr-wake forget ${plan.terminal}\n`,
     );
   }
+  reportWarnings(warnings);
   reportLabelSummary(labels);
   return EXIT.ok;
 }
@@ -278,6 +326,7 @@ async function main(args: readonly string[]): Promise<number> {
       args: [...args],
       options: {
         "dry-run": { type: "boolean" },
+        "session-only": { type: "boolean" },
         json: { type: "boolean" },
         timeout: { type: "string" },
         detach: { type: "boolean" },
@@ -298,6 +347,7 @@ async function main(args: readonly string[]): Promise<number> {
   try {
     return await dispatch(parsed.positionals, {
       dryRun: parsed.values["dry-run"] === true,
+      sessionOnly: parsed.values["session-only"] === true,
       timeout: parsed.values.timeout,
       json,
       detach: parsed.values.detach === true,
@@ -313,6 +363,7 @@ async function main(args: readonly string[]): Promise<number> {
 type RunArgs = { session: string | undefined; source: string | undefined; to: string | undefined; startedAt: string | undefined };
 type Flags = {
   dryRun: boolean;
+  sessionOnly: boolean;
   timeout: string | undefined;
   json: boolean;
   detach: boolean;
@@ -345,7 +396,16 @@ function strayRunnerOption(args: RunArgs): string | undefined {
 }
 
 function statusCommand(flags: Flags): Promise<number> {
-  const stray = flags.wait !== undefined ? "--wait" : flags.timeout !== undefined ? "--timeout" : flags.dryRun ? "--dry-run" : undefined;
+  const stray =
+    flags.wait !== undefined
+      ? "--wait"
+      : flags.timeout !== undefined
+        ? "--timeout"
+        : flags.dryRun
+          ? "--dry-run"
+          : flags.sessionOnly
+            ? "--session-only"
+            : undefined;
   return stray === undefined ? status(flags.json) : Promise.resolve(usageError(`${stray} does not go with status`));
 }
 
@@ -356,8 +416,12 @@ async function dispatch(
   const [terminal, machine, ...extra] = positionals;
   const detached = dispatchDetached(positionals, flags);
   if (detached !== undefined) return detached;
-  if (terminal === "init" && machine === undefined) return init(flags.json);
-  if (terminal === "doctor" && machine === undefined) return doctor(flags.json);
+  if (terminal === "init" && machine === undefined) {
+    return flags.sessionOnly ? usageError("--session-only does not go with init") : init(flags.json);
+  }
+  if (terminal === "doctor" && machine === undefined) {
+    return flags.sessionOnly ? usageError("--session-only does not go with doctor") : doctor(flags.json);
+  }
   if (terminal === undefined || machine === undefined || extra.length > 0) {
     return usageError("expected exactly <terminal> and <machine>");
   }
@@ -365,12 +429,12 @@ async function dispatch(
   if (timeoutSeconds === undefined) {
     return usageError(`--timeout takes a whole number of seconds from ${MIN_TIMEOUT_S} to ${MAX_TIMEOUT_S}`);
   }
-  return teleport({ terminal, machine, timeoutSeconds, dryRun: flags.dryRun, json: flags.json });
+  return teleport({ terminal, machine, timeoutSeconds, dryRun: flags.dryRun, sessionOnly: flags.sessionOnly, json: flags.json });
 }
 
 async function detachFrom(
   positionals: readonly string[],
-  flags: { dryRun: boolean; timeout: string | undefined; json: boolean; wait: string | undefined },
+  flags: { dryRun: boolean; sessionOnly: boolean; timeout: string | undefined; json: boolean; wait: string | undefined },
 ): Promise<number> {
   const [machine, ...extra] = positionals;
   if (machine === undefined || extra.length > 0) return usageError("--detach expects exactly <machine>: the session to move is the terminal this runs in");
@@ -381,18 +445,24 @@ async function detachFrom(
   }
   const waitSeconds = parseWait(flags.wait);
   if (waitSeconds === undefined) return usageError(`--wait takes a whole number of seconds from ${String(MIN_WAIT_S)} to ${String(MAX_WAIT_S)}`);
-  return await teleportDetached({ machine, timeoutSeconds, waitSeconds, json: flags.json });
+  return await teleportDetached({ machine, timeoutSeconds, waitSeconds, sessionOnly: flags.sessionOnly, json: flags.json });
 }
 
-type TeleportRequest = { terminal: string; machine: string; timeoutSeconds: number; dryRun: boolean; json: boolean };
+type TeleportRequest = { terminal: string; machine: string; timeoutSeconds: number; dryRun: boolean; sessionOnly: boolean; json: boolean };
 
-async function teleport({ terminal, machine, timeoutSeconds, dryRun, json }: TeleportRequest): Promise<number> {
+async function teleport({ terminal, machine, timeoutSeconds, dryRun, sessionOnly, json }: TeleportRequest): Promise<number> {
   const hc = new Hc();
   const gated = await gate(machine, hc);
   if (!gated.ok) return refuse(gated.refusal, json);
   const request = { terminal, machine: gated.machine };
-  if (dryRun) return showPlan(request, hc, json);
-  return report(await moveSession({ ...request, timeoutSeconds }, { hc, run: processRunner(), home: homedir() }), json);
+  if (dryRun) return showPlan({ ...request, sessionOnly }, hc, json);
+  return report(
+    await moveSession(
+      { ...request, timeoutSeconds, ...(sessionOnly ? { sessionOnly: true } : {}) },
+      { hc, run: processRunner(), home: homedir() },
+    ),
+    json,
+  );
 }
 
 /** From here on every hc call reaches the core: a terminal on an hc machine carries `HC_SESSION`, which would aim them at that machine. */
@@ -400,7 +470,19 @@ function reachCore(): void {
   delete process.env["HC_SESSION"];
 }
 
-async function teleportDetached({ machine, timeoutSeconds, waitSeconds, json }: { machine: string; timeoutSeconds: number; waitSeconds: number; json: boolean }): Promise<number> {
+async function teleportDetached({
+  machine,
+  timeoutSeconds,
+  waitSeconds,
+  sessionOnly,
+  json,
+}: {
+  machine: string;
+  timeoutSeconds: number;
+  waitSeconds: number;
+  sessionOnly: boolean;
+  json: boolean;
+}): Promise<number> {
   const source = sourceAddress(process.env);
   if (!source.ok) {
     return fail({ reason: "not_in_a_terminal", detail: "HC_TERMINAL_ID is not set: --detach moves the session of the hc terminal it runs in" }, json, EXIT.usage);
@@ -410,13 +492,30 @@ async function teleportDetached({ machine, timeoutSeconds, waitSeconds, json }: 
   const gated = await gate(machine, hc);
   if (!gated.ok) return refuse(gated.refusal, json);
   const started = await startDetached(
-    { source: source.source, ...(source.hcSession === undefined ? {} : { hcSession: source.hcSession }), machine: gated.machine, waitSeconds, timeoutSeconds },
+    {
+      source: source.source,
+      ...(source.hcSession === undefined ? {} : { hcSession: source.hcSession }),
+      machine: gated.machine,
+      waitSeconds,
+      timeoutSeconds,
+      ...(sessionOnly ? { sessionOnly: true } : {}),
+    },
     {
       hc,
       // The session types this command, so it is working; the runner checks idleness again before it stops it.
       plan: async (terminal, destination) => {
         const planned = await planSession({ terminal, machine: destination }, { hc, home: homedir(), requireIdle: false });
-        return planned.ok ? { ok: true, session: planned.plan.session.id } : planned;
+        if (!planned.ok) return planned;
+        if (sessionOnly && planned.plan.agent !== "pi") {
+          return {
+            ok: false,
+            refusal: {
+              reason: "session_only_unsupported",
+              detail: "--session-only is only supported for Pi sessions; omit --session-only for Claude sessions",
+            },
+          };
+        }
+        return { ok: true, session: planned.plan.session.id };
       },
       path: (session) => statePath(process.env, homedir(), session),
       entry: [process.execPath, fileURLToPath(import.meta.url)],
@@ -457,6 +556,7 @@ async function runner(stateFile: string, flags: Flags): Promise<number> {
     start,
     hc,
     ...(own.ok ? { runner: own.source } : {}),
+    ...(flags.sessionOnly ? { sessionOnly: true } : {}),
     move: (request) => moveSession(request, { hc, run, home: homedir() }),
     now: Date.now,
   });
@@ -544,10 +644,18 @@ async function doctor(json: boolean): Promise<number> {
   return exit;
 }
 
-async function showPlan(request: { terminal: string; machine: string }, hc: Hc, json: boolean): Promise<number> {
-  const result = await planSession(request, { hc, home: homedir() });
+async function showPlan(
+  request: { terminal: string; machine: string; sessionOnly: boolean },
+  hc: Hc,
+  json: boolean,
+): Promise<number> {
+  const result = await dryRunSession(
+    { terminal: request.terminal, machine: request.machine, ...(request.sessionOnly ? { sessionOnly: true } : {}) },
+    { hc, run: processRunner(), home: homedir() },
+  );
   if (!result.ok) return refuse(result.refusal, json);
-  process.stdout.write(json ? `${JSON.stringify(jsonPlan(result.plan))}\n` : `${renderPlan(result.plan)}\n`);
+  const meta: PlanDisplayMeta = { sessionOnly: result.sessionOnly, warnings: result.warnings };
+  process.stdout.write(json ? `${JSON.stringify(jsonPlan(result.plan, meta))}\n` : `${renderPlan(result.plan, meta)}\n`);
   return EXIT.ok;
 }
 
