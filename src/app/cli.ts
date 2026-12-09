@@ -34,7 +34,58 @@ const DEFAULT_WAIT_S = 300;
 const MIN_WAIT_S = 1;
 const MAX_WAIT_S = 3600;
 
+function piSteps(plan: SessionPlan): readonly string[] {
+  if (plan.relocate) {
+    return [
+      "preflight (check git repo, pi version, ~/.pi/agent)",
+      "verify source idle and no tool calls in flight",
+      "stop source terminal",
+      "resume in new hc terminal (--keep)",
+      "wait until idle and confirm resumed session",
+    ];
+  }
+  const rewriteNote =
+    plan.destination !== undefined && plan.sourceHome !== undefined && plan.destination.home !== plan.sourceHome
+      ? ` (rewrite header cwd & encoded dir: ${plan.sourceHome} -> ${plan.destination.home})`
+      : "";
+  return [
+    "preflight (check git repo, pi version, ~/.pi/agent)",
+    "carry git commits, staged, unstaged, untracked via refs/hc-teleport/<id>/*",
+    `carry Pi session JSONL${rewriteNote}; credentials (auth.json, keys, tokens) are never copied`,
+    "resume in new hc terminal (--keep)",
+    "wait until idle and confirm resumed session",
+    "verify source still idle and no tool calls in flight",
+    "stop source terminal and park source checkout",
+  ];
+}
+
 function renderPlan(plan: SessionPlan): string {
+  if (plan.agent === "pi") {
+    const version = plan.session.version === undefined ? "" : ` (Pi ${plan.session.version})`;
+    const destLines =
+      plan.destination === undefined
+        ? []
+        : [
+            `dest cwd    ${plan.destination.cwd}`,
+            `dest file   ${plan.destination.transcriptFile}`,
+          ];
+    return [
+      `agent       pi`,
+      `terminal    ${plan.terminal}`,
+      `source      ${plan.source ?? "local"}`,
+      `machine     ${plan.machine}`,
+      `cwd         ${plan.cwd}`,
+      ...destLines,
+      `session     ${plan.session.id}${version}`,
+      `config dir  ${plan.session.configDir}`,
+      `transcript  ${plan.transcript.file}`,
+      `credentials not copied (authenticate target separately; see README)`,
+      `resume      ${plan.resume.argv.map(shellQuote).join(" ")}`,
+      `relocate    ${String(plan.relocate)}`,
+      `steps`,
+      ...piSteps(plan).map((step, index) => `  ${String(index + 1)}. ${step}`),
+    ].join("\n");
+  }
   const version = plan.session.version === undefined ? "" : ` (Claude Code ${plan.session.version})`;
   return [
     `terminal    ${plan.terminal}`,
@@ -51,7 +102,7 @@ function renderPlan(plan: SessionPlan): string {
 }
 
 function jsonPlan(plan: SessionPlan): unknown {
-  return {
+  const base = {
     terminal: plan.terminal,
     // A session on the Mac prints as it always has; only another source is named.
     ...(plan.source === undefined || plan.source === "local" ? {} : { source: plan.source }),
@@ -61,6 +112,14 @@ function jsonPlan(plan: SessionPlan): unknown {
     transcript: { file: plan.transcript.file, dir: plan.transcript.dir ?? null },
     resume: plan.resume,
     relocate: plan.relocate,
+  };
+  if (plan.agent !== "pi") return base;
+  return {
+    ...base,
+    agent: "pi",
+    credentialsCopied: false,
+    ...(plan.destination === undefined ? {} : { destination: plan.destination }),
+    steps: piSteps(plan),
   };
 }
 

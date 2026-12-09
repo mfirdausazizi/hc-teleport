@@ -100,6 +100,27 @@ A refusal prints `{"refused":{"reason":"...","detail":"..."}}` on stdout under `
 | 3 | Refused, nothing changed on either side (also `doctor` without a config, and `init` without a terminal). |
 | 4 | Rolled back: the destination did not come up, or a step after the first write failed. The destination is as before; a carried move never touched the source, and a relocation resumed the session on the source again (the message names its new terminal). |
 
+## Pi Support
+
+`hc-teleport` also moves [Pi](https://github.com/earendil-works/pi) sessions running inside `hc` terminals (for example between a MacBook and a Mac Mini over Tailscale, and back), using the same pipeline: plan, preflight, carry git, carry transcript, resume in a new `hc` terminal (`--keep`), wait until idle, confirm, stop source, park source checkout, and roll back on failure.
+
+- **Session layout & path rewrite:** Pi stores each session as a single append-only JSONL file at `~/.pi/agent/sessions/--<cwd-encoded>--/<timestamp>_<id>.jsonl`, with an absolute `cwd` in line 1's JSON header. When the source and destination have different home directories (e.g. `/Users/alice` vs `/Users/bob`), `hc-teleport` rewrites the header `cwd` (and `parentSession` if under the source home), the encoded `--<cwd-encoded>--` directory name, and the destination checkout path while leaving conversation history lines untouched.
+- **Session discovery:** The Pi adapter recognizes terminals whose foreground is `pi` (or `node` reporting OSC 7501 `app: "pi"`) and unwraps login-shell wrappers used by Herdr App. It identifies the exact session file from OSC 7577 resume metadata (when reported by `hc`), the `pi.session` terminal label, an explicit `--session <id>` / `--session-id <id>` in argv, or an unambiguous single `.jsonl` file in the encoded session folder; if multiple sessions exist with no explicit identifier it refuses with `session_ambiguous` rather than guessing.
+- **Resume command:** Always resumes with `pi <allowed flags> --session <id>` — never `--continue` (`-c`). Positional prompts, prior session selectors, secrets (`--api-key`), `--no-session`, machine-specific path flags (`--agent-dir`, `--session-dir`, `--extension`, `--skill`, `--prompt-template`, `--theme`), and unknown flags are dropped or refused. `hc run --keep` pairs with Pi's OSC 7577 program-resume reporting (Pi 1.7.0+, `herdr-core` 0.1.23+) so the resumed terminal survives a core restart.
+- **Idle & in-flight tool call safety:** Before planning (unless `--detach`) and again right before stopping the source terminal, the Pi adapter checks both `hc` status (`idle`/`done` via OSC 7501) and the JSONL active branch. Any unresolved `toolCall` lacking a matching `toolResult` — or a torn/invalid trailing JSON line — refuses with `tool_call_in_flight` / `session_registry_unreadable`, because resuming mid-tool-call replays orphaned calls as `"No result provided"`.
+- **Dry-run:** `hc-teleport <terminal> <machine> --dry-run [--json]` prints the full Pi plan (resolved session id, source and rewritten destination `cwd` and transcript paths, `credentials: not copied`, exact resume command, and ordered move steps) without writing, starting, or stopping anything.
+
+### Pi Credentials & Target Authentication (macOS Keychain Caveat)
+
+`hc-teleport` **never copies** `~/.pi/agent/auth.json`, API keys, OAuth tokens, `.env`, `models.json`, `mcp.json`, `settings.json`, `trust.json`, or macOS Keychain items. Only the single session `.jsonl` file under `~/.pi/agent/sessions/` is transferred (symlinks and paths outside `~/.pi/agent/sessions/` are refused).
+
+Authenticate the target machine independently once before teleporting:
+
+1. **Direct OAuth providers (e.g., xAI / Anthropic / OpenAI):** Run `pi auth login` directly on the target Mac so each machine holds its own login (avoids OAuth refresh-token rotation invalidating the other Mac).
+2. **API key providers:** Export provider keys in the target machine's shell profile or configure `~/.pi/agent/models.json` on the target directly.
+3. **Project trust & config:** Trust the project directory once on the target Mac (`~/.pi/agent/trust.json`) and keep extensions/skills/settings aligned independently on both Macs.
+4. **macOS Keychain over SSH caveat:** Processes started from an SSH login inherit a **locked** macOS login keychain (`User interaction is not allowed`). Tools that read macOS Keychain (such as `agy` / Antigravity bridge credentials) will fail to authenticate if the target Mac's `herdr-core` (`hc`) was first launched over SSH. Start Herdr App / `herdr-core` inside the target Mac's own logged-in GUI session (for example with auto-login or opening Herdr once on the Mac Mini) so incoming SSH connections attach to that GUI-session core. Note also that Antigravity bridge conversation state (`AGY_CONVERSATIONS_DIR`) is external to Pi's JSONL file and is not copied by `hc-teleport`.
+
 ## Refusal reasons (exit 3)
 
 | Reason | When |
@@ -118,7 +139,10 @@ A refusal prints `{"refused":{"reason":"...","detail":"..."}}` on stdout under `
 | `same_machine` | The terminal runs on the machine it would move to (`t6c local`, `dev-home/t6c dev-home`). |
 | `mac_not_an_end` | Neither end is the Mac (`dev-home/t6c vps`) and the two machines do not share the session's disk; otherwise a move goes between the Mac and one `hc` machine. |
 | `local_name_taken` | `hc machine ls` lists a machine named `local`, the name hc-teleport uses for the Mac; rename it with `hc machine rename`. |
-| `not_claude` | The name of the terminal's foreground program (its basename) is not `claude`. |
+| `not_claude` | The name of the terminal's foreground program (its basename) is neither `claude` nor `pi`. |
+| `not_pi` | The Pi adapter received a terminal whose foreground program is not `pi`. |
+| `session_ambiguous` | Multiple Pi session files exist for the terminal's folder and no OSC 7577 resume record, `pi.session` label, or `--session <id>` identifies which one belongs to the terminal. |
+| `tool_call_in_flight` | A Pi session has an unresolved tool call on its active branch that would replay as `"No result provided"` on resume. |
 | `session_label_unreadable` | The `wake` label is not JSON, has a `v` other than 1, an `agent` other than `claude`, no `bin`, `session_id` or `agent_proc.pid`, no absolute `env.CLAUDE_CONFIG_DIR`, or a `bin` that is not an absolute path to the foreground program (the foreground may show the bare program name a wrapper leaves behind). |
 | `config_dir_unknown` | `<launcher> --where` failed or did not print an absolute path. |
 | `no_session` | The pid registry file does not exist. |

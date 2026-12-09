@@ -7,8 +7,12 @@ import { machineNamed, siteOf, snapshotGit, type GitMachine, type GitSite, type 
 export type GitCarryDeps = { hc: Pick<Hc, "exec" | "machines">; run: Runner };
 
 export type GitCarryRequest = {
-  /** An absolute path in the checkout, the same on both machines: the top level or a folder below it. */
+  /** An absolute path in the checkout on the source machine: the top level or a folder below it. */
   cwd: string;
+  /** Destination path when home paths differ between machines; defaults to `cwd`. */
+  destCwd?: string;
+  /** Destination repository top level when home paths differ between machines; defaults to the source's top level. */
+  destRoot?: string;
   /** The destination: `local` for the Mac, else an hc machine's name. */
   machine: string;
   /** The machine holding the checkout carried; `local` when absent. Exactly one of the two ends is `local`. */
@@ -26,8 +30,10 @@ export type CarriedState = {
   source?: string;
   /** The session id the refs are named by. */
   id: string;
-  /** The repository's top level, the checkout that was worked on; the same path on both machines. */
+  /** The destination repository's top level, the checkout that was worked on. */
   cwd: string;
+  /** The source repository's top level when it differs from `cwd`. */
+  sourceCwd?: string;
   /** The refs written on the destination, all under `refs/hc-teleport/<id>/`. */
   refs: string[];
   /** What the destination checkout was on before; absent when detached or without a commit. */
@@ -78,34 +84,43 @@ export const refNames = (id: string): { head: string; staged: string; worktree: 
  * destination's previous branch and HEAD. This session's refs from an earlier attempt are overwritten. Rejects with a
  * `RangeError` when neither end or both ends are the Mac.
  */
+function isSafeSshTarget(target: string | undefined): target is string {
+  return target !== undefined && target !== "" && !target.startsWith("-") && !/[\s\0]/.test(target);
+}
+
 export async function carryGit(request: GitCarryRequest, deps: GitCarryDeps): Promise<GitCarryOutcome> {
-  const { id, cwd, machine, source, remote } = checkedEnds(request);
+  const { id, cwd, destCwd, destRoot, machine, source, remote } = checkedEnds(request);
   const found = (await deps.hc.machines()).find((candidate) => candidate.name === remote);
   if (found === undefined) throw new Error(`hc knows no machine named ${remote}`);
-  if (found.sshTarget === undefined) return { status: "refused", reason: "machine_without_ssh" };
+  if (!isSafeSshTarget(found.sshTarget)) return { status: "refused", reason: "machine_without_ssh" };
 
   const from = source === LOCAL ? deps.run : machineNamed(source, deps.hc);
   const taken = await snapshotGit(cwd, from);
   if (!taken.ok) return { status: "refused", reason: taken.reason };
   const { snapshot } = taken;
   const { root } = snapshot;
+  const targetRoot = destRoot ?? root;
+  const targetCwd = destCwd ?? cwd;
 
-  const dest = new Destination(machineNamed(machine, deps.hc), root);
+  const dest = new Destination(machineNamed(machine, deps.hc), targetRoot);
   const site = siteOf(from);
-  const refusal = await destinationRefusal(dest, site, cwd, snapshot);
+  const refusal = await destinationRefusal(dest, site, targetCwd, snapshot);
   if (refusal !== undefined) return { status: "refused", reason: refusal };
 
   const previous = await dest.previousState();
   const branchPreviousHead = await dest.branchHead(snapshot.branch);
   const refs = refNames(id);
-  const transfer = { run: deps.run, site, root, address: `${found.sshTarget}:${root}`, snapshot, refs };
+  const localRoot = source === LOCAL ? root : targetRoot;
+  const remoteRoot = source === LOCAL ? targetRoot : root;
+  const transfer = { run: deps.run, site, localRoot, sourceRoot: root, address: `${found.sshTarget}:${remoteRoot}`, snapshot, refs };
   await (source === LOCAL ? push(transfer) : fetch(transfer));
 
   const state: CarriedState = {
     machine,
     source,
     id,
-    cwd: root,
+    cwd: targetRoot,
+    ...(targetRoot === root ? {} : { sourceCwd: root }),
     refs: Object.values(refs),
     ...previous,
     branch: snapshot.branch,
@@ -117,36 +132,57 @@ export async function carryGit(request: GitCarryRequest, deps: GitCarryDeps): Pr
 }
 
 /** The request's id, path and ends, validated: exactly one end is the Mac, and `remote` names the other. */
-function checkedEnds(request: GitCarryRequest): { id: string; cwd: string; machine: string; source: string; remote: string } {
+function checkedEnds(request: GitCarryRequest): {
+  id: string;
+  cwd: string;
+  destCwd?: string;
+  destRoot?: string;
+  machine: string;
+  source: string;
+  remote: string;
+} {
   const id = idSchema.parse(request.id);
-  const { cwd, machine } = request;
+  const { cwd, destCwd, destRoot, machine } = request;
   const source = request.source ?? LOCAL;
   if (!cwd.startsWith("/")) throw new Error(`the checkout path must be absolute, got ${cwd}`);
+  if (destCwd !== undefined && !destCwd.startsWith("/")) throw new Error(`the destination checkout path must be absolute, got ${destCwd}`);
+  if (destRoot !== undefined && !destRoot.startsWith("/")) throw new Error(`the destination repository root must be absolute, got ${destRoot}`);
   if ((machine === LOCAL) === (source === LOCAL)) {
     throw new RangeError(`a carry runs between the Mac (${LOCAL}) and one hc machine, got ${source} to ${machine}`);
   }
-  return { id, cwd, machine, source, remote: machine === LOCAL ? source : machine };
+  return {
+    id,
+    cwd,
+    ...(destCwd === undefined ? {} : { destCwd }),
+    ...(destRoot === undefined ? {} : { destRoot }),
+    machine,
+    source,
+    remote: machine === LOCAL ? source : machine,
+  };
 }
 
 type Transfer = {
   run: Runner;
   /** The source checkout, where the snapshot commits are stored. */
   site: GitSite;
-  root: string;
-  /** `<sshTarget>:<root>` of the remote end. */
+  /** Repository root on the local Mac (where git push/fetch runs). */
+  localRoot: string;
+  /** Repository root on the source machine (where snapshot refs live during fetch). */
+  sourceRoot: string;
+  /** `<sshTarget>:<remoteRoot>` of the remote end. */
   address: string;
   snapshot: GitSnapshot;
   refs: ReturnType<typeof refNames>;
 };
 
 /** Pushes the three snapshot commits by sha to this session's refs on the remote destination; forced, because nothing but this carry writes under the id and an earlier attempt may have left its refs. */
-async function push({ run, root, address, snapshot, refs }: Transfer): Promise<void> {
+async function push({ run, localRoot, address, snapshot, refs }: Transfer): Promise<void> {
   const pushed = [
     `+${snapshot.head}:${refs.head}`,
     `+${snapshot.staged}:${refs.staged}`,
     `+${snapshot.worktree}:${refs.worktree}`,
   ];
-  await run("git", ["-C", root, "push", "--atomic", "--quiet", "--", address, ...pushed], { timeoutMs: PUSH_TIMEOUT_MS });
+  await run("git", ["-C", localRoot, "push", "--atomic", "--quiet", "--", address, ...pushed], { timeoutMs: PUSH_TIMEOUT_MS });
 }
 
 /** Tries to delete every ref even when one fails; resolves with an error naming each ref left, of the type of the first failure (hc's, git's or another), or undefined when none is. */
@@ -173,7 +209,7 @@ async function deleteRefs(site: GitSite, root: string, refs: readonly string[]):
  * source gets them for the length of the fetch and loses them after it, whatever its outcome; a failure of the
  * fetch comes first, and a ref that could not be removed is reported when the fetch itself went well.
  */
-async function fetch({ run, site, root, address, snapshot, refs }: Transfer): Promise<void> {
+async function fetch({ run, site, localRoot, sourceRoot, address, snapshot, refs }: Transfer): Promise<void> {
   const commits: [string, string][] = [
     [refs.head, snapshot.head],
     [refs.staged, snapshot.staged],
@@ -181,16 +217,16 @@ async function fetch({ run, site, root, address, snapshot, refs }: Transfer): Pr
   ];
   let failure: unknown;
   try {
-    for (const [ref, commit] of commits) await site.git(root, ["update-ref", ref, commit]);
+    for (const [ref, commit] of commits) await site.git(sourceRoot, ["update-ref", ref, commit]);
     await run(
       "git",
-      ["-C", root, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--", address, ...commits.map(([ref]) => `+${ref}:${ref}`)],
+      ["-C", localRoot, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--", address, ...commits.map(([ref]) => `+${ref}:${ref}`)],
       { timeoutMs: PUSH_TIMEOUT_MS },
     );
   } catch (error) {
     failure = error;
   }
-  const leftover = await deleteRefs(site, root, commits.map(([ref]) => ref));
+  const leftover = await deleteRefs(site, sourceRoot, commits.map(([ref]) => ref));
   if (failure !== undefined) throw failure;
   if (leftover !== undefined) throw leftover;
 }
@@ -215,7 +251,22 @@ export async function undoGitCarry(
   const dest = new Destination(machineNamed(carried.machine, deps.hc), carried.cwd);
   if (!(await dest.hasAnyRef(carried.refs))) return;
   if (await dest.movedFrom(carried)) await dest.rewind(carried);
-  for (const ref of carried.refs) await dest.deleteRef(ref);
+  const leftRefs: string[] = [];
+  let firstError: unknown;
+  for (const ref of carried.refs) {
+    try {
+      await dest.deleteRef(ref);
+    } catch (error) {
+      leftRefs.push(ref);
+      firstError ??= error;
+    }
+  }
+  if (leftRefs.length > 0) {
+    const detail = firstError instanceof Error ? firstError.message : String(firstError);
+    const message = `${detail}; refs left: ${leftRefs.join(", ")}`;
+    if (firstError instanceof HcError) throw new HcError(message);
+    throw new Error(message, { cause: firstError });
+  }
 }
 
 /** Why the destination cannot take the carry, checked in the order a person would fix them; undefined when it can. */

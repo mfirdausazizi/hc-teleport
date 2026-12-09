@@ -28,14 +28,15 @@ export async function parkSource(
   const id = idSchema.parse(carried.id);
   const where = sourceOf(carried, deps);
   const site = siteOf(where);
-  const git = (args: readonly string[]): Promise<string> => site.git(carried.cwd, args);
+  const sourceCwd = carried.sourceCwd ?? carried.cwd;
+  const git = (args: readonly string[]): Promise<string> => site.git(sourceCwd, args);
   const refs = refNames(id);
   const { head, staged, worktree } = carried.carried;
   await git(["update-ref", refs.head, head]);
   await git(["update-ref", refs.staged, staged]);
   await git(["update-ref", refs.worktree, worktree]);
 
-  const changed = await whatChanged(carried, where);
+  const changed = await whatChanged(carried, sourceCwd, where);
   if (changed.length > 0) return { parked: false, reason: `the source changed after the carry: ${changed.join(", ")}` };
 
   await git(["read-tree", "-u", "--reset", "HEAD"]);
@@ -56,12 +57,12 @@ function sourceOf(carried: CarriedState, deps: { run: Runner; hc?: Pick<Hc, "exe
 }
 
 /** What a fresh snapshot of the source differs in from the carried one: "branch", "HEAD", "index", "working tree". */
-async function whatChanged(carried: CarriedState, where: Runner | GitMachine): Promise<string[]> {
-  const taken = await snapshotGit(carried.cwd, where);
+async function whatChanged(carried: CarriedState, sourceCwd: string, where: Runner | GitMachine): Promise<string[]> {
+  const taken = await snapshotGit(sourceCwd, where);
   if (!taken.ok) return ["branch"];
   const { snapshot } = taken;
   const site = siteOf(where);
-  const tree = async (commit: string): Promise<string> => (await site.git(carried.cwd, ["rev-parse", `${commit}^{tree}`])).trim();
+  const tree = async (commit: string): Promise<string> => (await site.git(sourceCwd, ["rev-parse", `${commit}^{tree}`])).trim();
   const changed: string[] = [];
   if (snapshot.branch !== carried.branch) changed.push("branch");
   if (snapshot.head !== carried.carried.head) changed.push("HEAD");

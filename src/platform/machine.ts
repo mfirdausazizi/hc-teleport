@@ -277,6 +277,21 @@ function hcFailureCode(reply: ExecResult): "ENOENT" | "ENOTDIR" | "failed" {
 }
 
 const FIND_KINDS: Readonly<Record<string, EntryKind>> = { f: "file", d: "dir", l: "symlink" };
+const BSD_STAT_KINDS: Readonly<Record<string, EntryKind>> = {
+  "Regular File": "file",
+  Directory: "dir",
+  "Symbolic Link": "symlink",
+};
+const UNSUPPORTED_OPTION = /illegal option|invalid option|unrecognized option|unknown primary|unknown predicate/i;
+const BSD_STAT_BATCH = 100;
+
+function isUnsupportedOption(reply: ExecResult): boolean {
+  return reply.code !== 0 && UNSUPPORTED_OPTION.test(reply.stderr);
+}
+
+function bsdKind(printed: string): EntryKind {
+  return BSD_STAT_KINDS[printed.trim()] ?? "other";
+}
 
 /** An hc machine, through `hc exec`, `hc file read` and `hc file write`, plus GNU `find`, `realpath`, `mktemp` and `rm` on it. */
 export class HcMachine implements Machine {
@@ -329,6 +344,11 @@ export class HcMachine implements Machine {
   async realpath(path: string): Promise<string> {
     assertAbsolute(this.name, path);
     const reply = await this.#exec(["realpath", "-ez", "--", path]);
+    if (isUnsupportedOption(reply)) {
+      const bsd = await this.#exec(["realpath", "--", path]);
+      this.#assertOk(bsd, `realpath ${path}`);
+      return bsd.stdout.endsWith("\n") ? bsd.stdout.slice(0, -1) : bsd.stdout;
+    }
     this.#assertOk(reply, `realpath ${path}`);
     return reply.stdout.endsWith("\0") ? reply.stdout.slice(0, -1) : reply.stdout;
   }
@@ -338,6 +358,7 @@ export class HcMachine implements Machine {
     // -H follows `dir` itself when it is a symlink to a folder, as the local read does; nothing below it is followed.
     // The path starts with `/`, so find can never read it as an option or an operator.
     const reply = await this.#exec(["find", "-H", dir, "-printf", FIND_FORMAT]);
+    if (isUnsupportedOption(reply)) return this.#bsdEntries(dir);
     this.#assertOk(reply, `list ${dir}`);
     const fields = reply.stdout.split("\0");
     fields.pop();
@@ -356,9 +377,41 @@ export class HcMachine implements Machine {
     return sorted(found);
   }
 
+  async #bsdEntries(dir: string): Promise<readonly Entry[]> {
+    const rootStat = await this.#exec(["stat", "-L", "-f", "%HT", "--", dir]);
+    this.#assertOk(rootStat, `list ${dir}`);
+    if (bsdKind(rootStat.stdout) !== "dir") {
+      throw new MachineError(this.name, "ENOTDIR", `list ${dir}: not a directory`);
+    }
+    const listed = await this.#exec(["find", "-H", dir, "-mindepth", "1", "-print0"]);
+    this.#assertOk(listed, `list ${dir}`);
+    const rawPaths = listed.stdout.split("\0").filter((entry) => entry !== "");
+    const found: Entry[] = [];
+    for (let at = 0; at < rawPaths.length; at += BSD_STAT_BATCH) {
+      const batch = rawPaths.slice(at, at + BSD_STAT_BATCH);
+      const types = await this.#exec(["stat", "-f", "%HT", "--", ...batch]);
+      this.#assertOk(types, `list ${dir}`);
+      const lines = types.stdout.replace(/\n$/, "").split("\n");
+      if (lines.length !== batch.length) {
+        throw new MachineError(this.name, "unexpected_reply", `stat ${dir} printed ${String(lines.length)} types for ${String(batch.length)} paths`);
+      }
+      for (let i = 0; i < batch.length; i += 1) {
+        const entryPath = batch[i];
+        if (entryPath !== undefined) found.push({ path: entryPath, kind: bsdKind(lines[i] ?? "") });
+      }
+    }
+    return sorted(found);
+  }
+
   async kind(path: string): Promise<EntryKind | undefined> {
     assertAbsolute(this.name, path);
     const reply = await this.#exec(["find", "-P", path, "-maxdepth", "0", "-printf", "%y"]);
+    if (isUnsupportedOption(reply)) {
+      const bsd = await this.#exec(["stat", "-f", "%HT", "--", path]);
+      if (bsd.code !== 0 && hcFailureCode(bsd) !== "failed") return undefined;
+      this.#assertOk(bsd, `stat ${path}`);
+      return bsdKind(bsd.stdout);
+    }
     if (reply.code === 1 && hcFailureCode(reply) !== "failed") return undefined;
     this.#assertOk(reply, `stat ${path}`);
     const type = findTypeSchema.safeParse(reply.stdout);
