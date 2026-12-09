@@ -2,11 +2,22 @@ import { HcError, type Hc, type HcExecResult } from "../platform/hc.ts";
 import { ProcessError, type Runner } from "../platform/process.ts";
 import type { AgentAdapter, DestinationRefusalReason, RemoteRun } from "../session/agent-adapter.ts";
 import type { SessionPlan } from "../session/index.ts";
+import { rewritePathPrefix } from "../session/pi-transcript.ts";
 
 type Refusal = { reason: DestinationRefusalReason | "dest_repo_missing"; detail: string };
 
 export type PreflightResult =
-  | { ok: true; destination: { home: string; configDir: string; version: string } }
+  | {
+      ok: true;
+      destination: {
+        home: string;
+        configDir: string;
+        version: string;
+        executable?: string;
+        cwd?: string;
+        repoRoot?: string;
+      };
+    }
   | { ok: false; refusal: Refusal };
 
 function refused(reason: Refusal["reason"], detail: string): PreflightResult {
@@ -77,6 +88,35 @@ export async function preflight(
 
   const sourceTop = await topLevelOnSource(plan, deps);
 
+  if (plan.agent === "pi") {
+    const home = homeOf(await run(["printenv", "HOME"]), machine);
+    const sourceHome = plan.sourceHome;
+    const destCwd = sourceHome === undefined ? plan.cwd : rewritePathPrefix(plan.cwd, sourceHome, home);
+    const expectedTop = sourceHome === undefined ? sourceTop : rewritePathPrefix(sourceTop, sourceHome, home);
+    const top = await run(["git", "-C", destCwd, "rev-parse", "--show-toplevel"]);
+    if (top.code !== 0) {
+      const why = top.stderr.trim();
+      return refused("dest_repo_missing", `${destCwd} is not a git work tree on ${machine}${why === "" ? "" : `: ${why}`}`);
+    }
+    const toplevel = top.stdout.trim();
+    if (toplevel !== expectedTop) {
+      return refused(
+        "dest_repo_missing",
+        `${destCwd} on ${machine} is inside the work tree ${toplevel}, not ${expectedTop}, the expected repository root`,
+      );
+    }
+    const agentResult = await checkAgent({ plan, home }, { machine, run }, deps.adapter);
+    if (!agentResult.ok) return agentResult;
+    return {
+      ok: true,
+      destination: {
+        ...agentResult.destination,
+        ...(destCwd === plan.cwd ? {} : { cwd: destCwd }),
+        ...(expectedTop === sourceTop ? {} : { repoRoot: expectedTop }),
+      },
+    };
+  }
+
   // -C rather than --cwd: a path that does not exist is then a git failure, not an hc one.
   const top = await run(["git", "-C", plan.cwd, "rev-parse", "--show-toplevel"]);
   if (top.code !== 0) {
@@ -112,5 +152,13 @@ async function checkAgent(
     remote,
   );
   if (!checked.ok) return checked;
-  return { ok: true, destination: { home, configDir: checked.configDir, version: checked.version } };
+  return {
+    ok: true,
+    destination: {
+      home,
+      configDir: checked.configDir,
+      version: checked.version,
+      ...(checked.executable === undefined ? {} : { executable: checked.executable }),
+    },
+  };
 }

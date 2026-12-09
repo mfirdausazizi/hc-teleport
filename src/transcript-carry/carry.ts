@@ -50,6 +50,10 @@ export type CarryRequest = {
   sourceHome: string;
   destConfigDir: string;
   destHome: string;
+  /** Optional adapter-specific transcript content rewriter; defaults to `rewriteHome`. */
+  rewrite?: (text: string, sourceHome: string, destHome: string) => { text: string; existing: number };
+  /** Optional adapter-specific destination path mapper; defaults to preserving the path relative to `sourceConfigDir`. */
+  destPathFor?: (sourcePath: string) => string;
 };
 
 export type CarryDeps = {
@@ -94,11 +98,13 @@ export async function carryTranscript(request: CarryRequest, deps: CarryDeps): P
   const sources = await collectSources(request, source);
   let destHomeCount = 0;
   const prepared: Prepared[] = [];
+  const rewrite = request.rewrite ?? rewriteHome;
+  const destPathFor = request.destPathFor ?? ((path: string) => join(request.destConfigDir, relative(request.sourceConfigDir, path)));
   for (const path of sources) {
-    const rewritten = rewriteHome(await readText(source, path), request.sourceHome, request.destHome);
+    const rewritten = rewrite(await readText(source, path), request.sourceHome, request.destHome);
     destHomeCount += rewritten.existing;
     prepared.push({
-      destPath: join(request.destConfigDir, relative(request.sourceConfigDir, path)),
+      destPath: destPathFor(path),
       chunks: toChunks(rewritten.text, path),
     });
   }
@@ -118,6 +124,8 @@ export async function carryTranscript(request: CarryRequest, deps: CarryDeps): P
       await undoTranscriptCarry(result, deps);
     } catch (putBack) {
       if (putBack instanceof TranscriptPutBackError) throw new TranscriptPutBackError(putBack.left, error);
+      const detail = putBack instanceof Error ? putBack.message : String(putBack);
+      throw new TranscriptPutBackError([`transcript put-back failed unexpectedly: ${detail}`], error);
     }
     throw error;
   }
@@ -202,6 +210,8 @@ class HcFailuresAsHcError implements Machine {
   }
 }
 
+const BSD_DD_UNSUPPORTED = /unknown open flag|illegal option|unrecognized operand|unknown operand/i;
+
 async function place(file: Prepared, result: CarryResult, deps: CarryDeps): Promise<void> {
   assertInside(result.destConfigDir, file.destPath);
   const destination = machineFor(result.machine, deps);
@@ -214,9 +224,25 @@ async function place(file: Prepared, result: CarryResult, deps: CarryDeps): Prom
       // No stdin cap applies here, and the Mac's dd has no append mode, so the whole file is written at once.
       await destination.writeFile(temporary, file.chunks.join(""));
     } else {
+      let usePosixAppend = false;
       for (const chunk of file.chunks) {
-        // dd appends without a shell; the temporary name is new, so the first chunk creates it.
-        await remote.run(["dd", `of=${temporary}`, "oflag=append", "conv=notrunc", "status=none"], chunk);
+        if (usePosixAppend) {
+          // Compile-time constant script; `temporary` is passed strictly as positional $1 (never interpolated).
+          await remote.run(["sh", "-c", 'exec cat >> "$1"', "_", temporary], chunk);
+          continue;
+        }
+        try {
+          // dd appends without a shell on GNU coreutils; the temporary name is new, so the first chunk creates it.
+          await remote.run(["dd", `of=${temporary}`, "oflag=append", "conv=notrunc", "status=none"], chunk);
+        } catch (error) {
+          // macOS BSD `dd` rejects `oflag=append`; fall back to POSIX append with positional $1.
+          if (error instanceof HcError && BSD_DD_UNSUPPORTED.test(error.message)) {
+            usePosixAppend = true;
+            await remote.run(["sh", "-c", 'exec cat >> "$1"', "_", temporary], chunk);
+          } else {
+            throw error;
+          }
+        }
       }
     }
     if (await remote.exists(file.destPath)) {

@@ -17,11 +17,22 @@ const terminalSchema = z.object({
     .nullish()
     .transform((code) => code ?? undefined),
   status: z
-    .object({ state: z.string() })
+    .object({ state: z.string(), app: z.string().optional() })
     .nullish()
     .transform((status) => status ?? undefined),
   foreground: processSchema.optional(),
   labels: z.record(z.string(), z.string()).optional(),
+  resume: z
+    .union([
+      z.array(z.string()).min(1),
+      z.object({ argv: z.array(z.string()).min(1), cwd: z.string().optional() }),
+    ])
+    .nullable()
+    .transform((value) => {
+      if (value === null) return undefined;
+      return Array.isArray(value) ? { argv: value } : value;
+    })
+    .optional(),
 });
 
 const machineSchema = z

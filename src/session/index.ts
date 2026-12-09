@@ -1,7 +1,19 @@
+import { basename, posix } from "node:path";
 import type { Hc, HcMachine as HcListedMachine, HcTerminal } from "../platform/hc.ts";
 import { HcMachine, LocalMachine, type Machine } from "../platform/machine.ts";
 import type { AdapterRefusalReason, AgentAdapter, AgentSession, ResumeArgvResult } from "./agent-adapter.ts";
 import { ClaudeAdapter } from "./claude-adapter.ts";
+import { PiAdapter, resolvePiExecutable } from "./pi-adapter.ts";
+import { unwrapPiArgv } from "./pi-resume-argv.ts";
+import { rewritePathPrefix, rewritePiSessionPath } from "./pi-transcript.ts";
+
+export type PlannedDestination = {
+  home: string;
+  cwd: string;
+  configDir: string;
+  transcriptFile: string;
+  executable?: string;
+};
 
 export type SessionPlan = {
   terminal: string;
@@ -17,6 +29,12 @@ export type SessionPlan = {
   relocate: boolean;
   /** The adapter that recognized the terminal, for the checks that follow the plan. */
   adapter: AgentAdapter;
+  /** Present for Pi plans; omitted on Claude plans to keep Claude's output shape unchanged. */
+  agent?: "claude" | "pi";
+  /** Source machine's home directory, recorded for Pi path rewriting. */
+  sourceHome?: string;
+  /** Predicted destination paths for Pi when destination home can be read during planning. */
+  destination?: PlannedDestination;
 };
 
 export type SessionRefusal = {
@@ -84,11 +102,15 @@ function endsRefusal(source: string, destination: string, listed: readonly HcLis
 }
 
 const DEVICE_AND_INODE = /^\d+:\d+\n$/;
+const UNSUPPORTED_STAT = /illegal option|invalid option|unrecognized option/i;
 
 /** What a machine reports for a file as `<device>:<inode>`, or nothing when it cannot say. */
 async function identityOn(machine: Machine, file: string): Promise<string | undefined> {
   try {
-    const printed = await machine.exec(["stat", "-c", "%d:%i", "--", file]);
+    let printed = await machine.exec(["stat", "-c", "%d:%i", "--", file]);
+    if (printed.code !== 0 && UNSUPPORTED_STAT.test(printed.stderr)) {
+      printed = await machine.exec(["stat", "-f", "%d:%i", "--", file]);
+    }
     return printed.code === 0 && DEVICE_AND_INODE.test(printed.stdout) ? printed.stdout.trim() : undefined;
   } catch {
     return undefined;
@@ -123,15 +145,67 @@ function terminalRefusal(name: string, terminal: HcTerminal, requireIdle: boolea
   return undefined;
 }
 
+function piResumeSource(terminal: HcTerminal): readonly string[] {
+  if (terminal.resume !== undefined && basename(terminal.resume.argv[0] ?? "") === "pi") {
+    return terminal.resume.argv;
+  }
+  const unwrapped = unwrapPiArgv(terminal.argv);
+  if (basename(unwrapped[0] ?? "") === "pi") return unwrapped;
+  const fg = terminal.foreground?.argv.filter((token) => token !== "");
+  if (fg !== undefined && basename(fg[0] ?? "") === "pi") return fg;
+  if (terminal.status?.app === "pi") return ["pi"];
+  return terminal.argv;
+}
+
 /**
  * The resume command: from the agent's own launch record when the session has one, run through `env`
  * so the config directory survives a wrapper that only exported it; else from the terminal's argv.
  */
 function resumeOf(adapter: AgentAdapter, terminal: HcTerminal, session: AgentSession): ResumeArgvResult {
+  if (adapter.agent === "pi") return adapter.buildResumeArgv(piResumeSource(terminal), session.id);
   if (session.launch === undefined) return adapter.buildResumeArgv(terminal.argv, session.id);
   const resume = adapter.buildResumeArgv([session.launch.bin, ...session.launch.flags], session.id);
   if (!resume.ok) return resume;
   return { ok: true, argv: ["env", `CLAUDE_CONFIG_DIR=${session.configDir}`, ...resume.argv] };
+}
+
+async function piDestinationPreview(
+  sourceMachine: Machine,
+  destMachine: Machine,
+  cwd: string,
+  configDir: string,
+  transcriptFile: string,
+): Promise<{ sourceHome: string; destination?: PlannedDestination }> {
+  const sourceHome = await sourceMachine.home();
+  let destHome: string | undefined;
+  try {
+    destHome = await destMachine.home();
+  } catch {
+    return { sourceHome };
+  }
+  let executable: string | undefined;
+  try {
+    const resolved = await resolvePiExecutable("pi", {
+      machine: destMachine.name,
+      run: (argv) => destMachine.exec(argv),
+    });
+    if (resolved.ok) executable = resolved.path;
+  } catch {
+    // Best-effort preview only; preflight enforces absolute binary resolution before a move.
+  }
+  const destConfigDir = posix.join(destHome, ".pi", "agent");
+  const destCwd = rewritePathPrefix(cwd, sourceHome, destHome);
+  const destTranscriptFile = rewritePiSessionPath(transcriptFile, configDir, destConfigDir, cwd, sourceHome, destHome);
+  return {
+    sourceHome,
+    destination: {
+      home: destHome,
+      cwd: destCwd,
+      configDir: destConfigDir,
+      transcriptFile: destTranscriptFile,
+      ...(executable === undefined ? {} : { executable }),
+    },
+  };
 }
 
 /**
@@ -159,20 +233,28 @@ export async function planSession(
   const badEnds = endsRefusal(source, request.machine, await deps.hc.machines());
   if (badEnds !== undefined) return badEnds;
 
-  const adapters: readonly AgentAdapter[] = [new ClaudeAdapter(machineNamed(source, deps))];
+  const sourceMachine = machineNamed(source, deps);
+  const destMachine = machineNamed(request.machine, deps);
+  const adapters: readonly AgentAdapter[] = [new ClaudeAdapter(sourceMachine), new PiAdapter(sourceMachine)];
   const adapter = adapters.find((candidate) => candidate.recognizes(terminal));
   if (adapter === undefined) {
-    return refused("not_claude", `the foreground process of ${terminal.address} is not claude`);
+    return refused("not_claude", `the foreground process of ${terminal.address} is not claude or pi`);
   }
-  const found = await adapter.findSession(terminal);
+  const found = await adapter.findSession(terminal, { requireIdle: deps.requireIdle ?? true });
   if (!found.ok) return found;
   const resume = resumeOf(adapter, terminal, found.session);
   if (!resume.ok) return resume;
 
   const { id, configDir, version, transcript } = found.session;
-  const relocate = await sharesDisk(machineNamed(source, deps), machineNamed(request.machine, deps), transcript.file);
+  const relocate = await sharesDisk(sourceMachine, destMachine, transcript.file);
   const apart = diskRefusal(source, request.machine, relocate);
   if (apart !== undefined) return apart;
+
+  const piMeta =
+    adapter.agent === "pi"
+      ? await piDestinationPreview(sourceMachine, destMachine, terminal.cwd, configDir, transcript.file)
+      : undefined;
+
   return {
     ok: true,
     plan: {
@@ -185,6 +267,9 @@ export async function planSession(
       resume: { argv: resume.argv },
       relocate,
       adapter,
+      ...(adapter.agent === "pi" ? { agent: "pi" as const } : {}),
+      ...(piMeta === undefined ? {} : { sourceHome: piMeta.sourceHome }),
+      ...(piMeta?.destination === undefined ? {} : { destination: piMeta.destination }),
     },
   };
 }

@@ -1,9 +1,12 @@
+import { posix } from "node:path";
 import { carryGit, parkSource, undoGitCarry } from "../git-carry/index.ts";
 import { HcError, type Hc, type HcTerminal, type HcWaitOutcome } from "../platform/hc.ts";
 import { HcMachine, MachineError } from "../platform/machine.ts";
 import type { Runner } from "../platform/process.ts";
 import type { RemoteRun } from "../session/agent-adapter.ts";
 import { planSession, type SessionPlan } from "../session/index.ts";
+import { resolvePiExecutable } from "../session/pi-adapter.ts";
+import { rewritePiSessionPath, rewritePiTranscript } from "../session/pi-transcript.ts";
 import { preflight } from "../preflight/index.ts";
 import { carryTranscript, TranscriptCarryError, TranscriptPutBackError, undoTranscriptCarry } from "../transcript-carry/index.ts";
 
@@ -84,12 +87,21 @@ export async function moveSession(
   const { plan } = planned;
   const checked = await preflight({ plan, machine }, { hc: deps.hc, run: deps.run, adapter: plan.adapter });
   if (!checked.ok) return { status: "refused", refusal: checked.refusal };
-  if (plan.relocate) return relocateSession(plan, request.timeoutSeconds, deps);
+  if (plan.relocate) return relocateSession(plan, checked.destination, request.timeoutSeconds, deps);
 
   const source = remoteSource(plan);
   const sourceHome = source === undefined ? deps.home : await new HcMachine(source, deps.hc).home();
+  const destCwd = plan.agent === "pi" ? (checked.destination.cwd ?? plan.cwd) : plan.cwd;
+  const destRoot = plan.agent === "pi" ? checked.destination.repoRoot : undefined;
   const git = await carryGit(
-    { cwd: plan.cwd, machine, ...(source === undefined ? {} : { source }), id: plan.session.id },
+    {
+      cwd: plan.cwd,
+      ...(destCwd === plan.cwd ? {} : { destCwd }),
+      ...(destRoot === undefined ? {} : { destRoot }),
+      machine,
+      ...(source === undefined ? {} : { source }),
+      id: plan.session.id,
+    },
     { hc: deps.hc, run: deps.run },
   );
   if (git.status === "refused") {
@@ -102,8 +114,8 @@ export async function moveSession(
   }
   let destination: string;
   try {
-    destination = await comeUp(plan, { dest: checked.destination, sourceHome }, request.timeoutSeconds, written, deps);
-    await requireSourceIdle(terminal, deps.hc);
+    destination = await comeUp(plan, { dest: checked.destination, destCwd, sourceHome }, request.timeoutSeconds, written, deps);
+    await requireSourceIdle(plan, deps.hc);
   } catch (error) {
     return rollBack(written, error, deps);
   }
@@ -121,9 +133,14 @@ export async function moveSession(
  * source is checked idle and stopped; the core's herdr-wake record is forgotten (a failed forget is reported, not
  * undone); then the session resumes on the destination, and on the source again when the destination does not come up.
  */
-async function relocateSession(plan: SessionPlan, timeoutSeconds: number, deps: MoveDeps): Promise<MoveOutcome> {
+async function relocateSession(
+  plan: SessionPlan,
+  dest: { executable?: string },
+  timeoutSeconds: number,
+  deps: MoveDeps,
+): Promise<MoveOutcome> {
   try {
-    await requireSourceIdle(plan.terminal, deps.hc);
+    await requireSourceIdle(plan, deps.hc);
   } catch (error) {
     return error instanceof DidNotComeUp
       ? { status: "refused", refusal: { reason: error.reason, detail: error.message } }
@@ -139,7 +156,19 @@ async function relocateSession(plan: SessionPlan, timeoutSeconds: number, deps: 
   const configDir = plan.session.configDir;
   let started: string | undefined;
   try {
-    const destination = await resumeOn(plan, { machine: plan.machine, configDir, timeoutSeconds, onStarted: (address) => void (started = address) }, deps);
+    const destination = await resumeOn(
+      plan,
+      {
+        machine: plan.machine,
+        cwd: plan.cwd,
+        configDir,
+        ...(dest.executable === undefined ? {} : { executable: dest.executable }),
+        ...(plan.agent === "pi" ? { sessionFile: plan.transcript.file } : {}),
+        timeoutSeconds,
+        onStarted: (address) => void (started = address),
+      },
+      deps,
+    );
     return { status: "moved", plan, relocated: true, destination, ...forgot };
   } catch (error) {
     return backToSource(plan, { cause: error, started, timeoutSeconds }, deps);
@@ -187,7 +216,29 @@ async function backToSource(
     }
   }
   try {
-    const resumedAt = await resumeOn(plan, { machine, configDir: plan.session.configDir, timeoutSeconds, onStarted: () => undefined }, deps);
+    let sourceExecutable: string | undefined;
+    if (plan.agent === "pi") {
+      const place = machine === "local" ? {} : { on: machine };
+      const resolved = await resolvePiExecutable(plan.resume.argv[0] ?? "pi", {
+        machine,
+        run: (argv) => deps.hc.exec(argv, place),
+      });
+      if (!resolved.ok) throw new DidNotComeUp(resolved.refusal.reason, resolved.refusal.detail);
+      sourceExecutable = resolved.path;
+    }
+    const resumedAt = await resumeOn(
+      plan,
+      {
+        machine,
+        cwd: plan.cwd,
+        configDir: plan.session.configDir,
+        ...(sourceExecutable === undefined ? {} : { executable: sourceExecutable }),
+        ...(plan.agent === "pi" ? { sessionFile: plan.transcript.file } : {}),
+        timeoutSeconds,
+        onStarted: () => undefined,
+      },
+      deps,
+    );
     return { status: "rolled_back", ...reason, resumedAt };
   } catch (error) {
     return { status: "rollback_failed", relocated: true, cause: `${reason.reason}: ${reason.detail}`, left: [`${stranded} (${messageOf(error)})`] };
@@ -199,24 +250,44 @@ export function shellQuote(token: string): string {
   return /^[\w@%+=:,./-]+$/.test(token) ? token : `'${token.replaceAll("'", `'\\''`)}'`;
 }
 
+/** Replaces bare `pi` with the destination's resolved absolute binary path so `hc run` never matches an `hc` template. */
+function resolvePiLaunchArgv(argv: readonly string[], executable: string | undefined, machine: string): readonly string[] {
+  if (executable === undefined || !posix.isAbsolute(executable) || /[\r\n\0]/.test(executable) || executable.endsWith("/")) {
+    throw new DidNotComeUp(
+      "dest_executable_missing",
+      `no absolute pi binary path resolved on ${machine}; refusing to launch ${JSON.stringify(argv[0] ?? "")} because hc run treats bare template names as templates`,
+    );
+  }
+  return [executable, ...argv.slice(1)];
+}
+
 /** Resumes the plan's session on a machine, waits until it is idle and confirms it; resolves with the new terminal. */
 async function resumeOn(
   plan: SessionPlan,
-  target: { machine: string; configDir: string; timeoutSeconds: number; onStarted: (address: string) => void },
+  target: {
+    machine: string;
+    cwd: string;
+    configDir: string;
+    executable?: string;
+    sessionFile?: string;
+    timeoutSeconds: number;
+    onStarted: (address: string) => void;
+  },
   deps: MoveDeps,
 ): Promise<string> {
-  const { machine, configDir, timeoutSeconds, onStarted } = target;
+  const { machine, cwd, configDir, executable, sessionFile, timeoutSeconds, onStarted } = target;
   const { hc } = deps;
   // hc runs on the Mac when no machine is named, with the PATH its terminals start with; `local` is never a name it knows.
   const place = machine === "local" ? {} : { on: machine };
   const deadline = Date.now() + timeoutSeconds * 1000;
-  const address = await hc.run(plan.resume.argv, { ...place, cwd: plan.cwd, keep: true });
+  const launchArgv = plan.agent === "pi" ? resolvePiLaunchArgv(plan.resume.argv, executable, machine) : plan.resume.argv;
+  const address = await hc.run(launchArgv, { ...place, cwd, keep: true });
   onStarted(address);
   await waitUntilStopped(hc, address, deadline);
   const remote: RemoteRun = { machine, run: (argv) => hc.exec(argv, place) };
   const confirmed = await plan.adapter.confirmResumed(
     await terminalWithForeground(hc, address, deadline),
-    { sessionId: plan.session.id, configDir },
+    { sessionId: plan.session.id, configDir, ...(sessionFile === undefined ? {} : { sessionFile }) },
     remote,
   );
   if (!confirmed.ok) throw new DidNotComeUp("not_resumed", `${confirmed.refusal.reason}: ${confirmed.refusal.detail}`);
@@ -231,15 +302,23 @@ function remoteSource(plan: SessionPlan): string | undefined {
 const IDLE_STATES: ReadonlySet<string> = new Set(["done", "idle"]);
 
 /** The source may have started working while the destination came up; stopping it then would lose that work. */
-async function requireSourceIdle(source: string, hc: Hc): Promise<void> {
+async function requireSourceIdle(plan: SessionPlan, hc: Hc): Promise<void> {
+  const source = plan.terminal;
   const terminal = await hc.terminal(source);
   if (terminal.state !== "live" || terminal.exit_code !== undefined) {
-    const exit = terminal.exit_code === undefined ? "" : ` with exit code ${terminal.exit_code}`;
+    const exit = terminal.exit_code === undefined ? "" : ` with exit code ${String(terminal.exit_code)}`;
     throw new DidNotComeUp("source_not_idle", `${source} is ${terminal.state}${exit}, not running`);
   }
   const status = terminal.status?.state;
   if (status === undefined || !IDLE_STATES.has(status)) {
     throw new DidNotComeUp("source_not_idle", `${source} reports status ${status ?? "none"}, not done or idle`);
+  }
+  if (plan.adapter.checkSourceIdle !== undefined) {
+    const checked = await plan.adapter.checkSourceIdle(terminal, {
+      id: plan.session.id,
+      transcriptFile: plan.transcript.file,
+    });
+    if (!checked.ok) throw new DidNotComeUp(checked.refusal.reason, checked.refusal.detail);
   }
 }
 
@@ -253,13 +332,17 @@ async function park(git: Extract<Carried, { status: "carried" }>, deps: MoveDeps
 
 async function comeUp(
   plan: SessionPlan,
-  ends: { dest: { home: string; configDir: string }; sourceHome: string },
+  ends: { dest: { home: string; configDir: string; executable?: string }; destCwd: string; sourceHome: string },
   timeoutSeconds: number,
   written: Written,
   deps: MoveDeps,
 ): Promise<string> {
-  const { dest } = ends;
+  const { dest, destCwd } = ends;
   const source = remoteSource(plan);
+  const isPi = plan.agent === "pi";
+  const piDestFile = isPi
+    ? rewritePiSessionPath(plan.transcript.file, plan.session.configDir, dest.configDir, plan.cwd, ends.sourceHome, dest.home)
+    : undefined;
   written.transcript = await carryTranscript(
     {
       machine: plan.machine,
@@ -269,12 +352,27 @@ async function comeUp(
       sourceHome: ends.sourceHome,
       destConfigDir: dest.configDir,
       destHome: dest.home,
+      ...(isPi
+        ? {
+            rewrite: rewritePiTranscript,
+            destPathFor: (sourcePath: string) =>
+              rewritePiSessionPath(sourcePath, plan.session.configDir, dest.configDir, plan.cwd, ends.sourceHome, dest.home),
+          }
+        : {}),
     },
     { hc: deps.hc },
   );
   return resumeOn(
     plan,
-    { machine: plan.machine, configDir: dest.configDir, timeoutSeconds, onStarted: (address) => void (written.address = address) },
+    {
+      machine: plan.machine,
+      cwd: destCwd,
+      configDir: dest.configDir,
+      ...(dest.executable === undefined ? {} : { executable: dest.executable }),
+      ...(piDestFile === undefined ? {} : { sessionFile: piDestFile }),
+      timeoutSeconds,
+      onStarted: (address) => void (written.address = address),
+    },
     deps,
   );
 }

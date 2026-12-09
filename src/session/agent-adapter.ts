@@ -11,13 +11,16 @@ export type AgentSession = {
 
 export type AdapterRefusalReason =
   | "not_claude"
+  | "not_pi"
   | "config_dir_unknown"
   | "no_session"
+  | "session_ambiguous"
   | "session_registry_unreadable"
   | "session_label_unreadable"
   | "session_registry_stale"
   | "session_unreadable"
   | "session_mismatch"
+  | "tool_call_in_flight"
   | "terminal_not_running"
   | "flag_not_allowed"
   | "flag_missing_value";
@@ -54,7 +57,7 @@ export type DestinationRequest = {
 };
 
 export type DestinationResult =
-  | { ok: true; configDir: string; version: string }
+  | { ok: true; configDir: string; version: string; executable?: string }
   | { ok: false; refusal: DestinationRefusal };
 
 export type ResumeExpectation = {
@@ -62,16 +65,25 @@ export type ResumeExpectation = {
   sessionId: string;
   /** The agent's config directory on the destination, from `checkDestination`. */
   configDir: string;
+  /** The expected session file on the destination, when known by the caller. */
+  sessionFile?: string;
 };
 
 export type ResumeConfirmation = { ok: true } | { ok: false; refusal: AdapterRefusal };
 
+export type FindSessionOptions = {
+  /** False when planning a detached self-move while the source terminal is still executing. */
+  requireIdle?: boolean;
+};
+
 /** What the core needs from a coding agent; each agent enters through one implementation. */
 export interface AgentAdapter {
+  /** Agent identifier when distinct from the default Claude adapter. */
+  readonly agent?: "claude" | "pi";
   /** Whether the terminal is running this agent. */
   recognizes(terminal: HcTerminal): boolean;
   /** The session behind a recognized terminal and where its transcript lives, or why it cannot be found. */
-  findSession(terminal: HcTerminal): Promise<SessionResult>;
+  findSession(terminal: HcTerminal, options?: FindSessionOptions): Promise<SessionResult>;
   /** The command that resumes the session, derived from the argv the terminal was started with. */
   buildResumeArgv(source: readonly string[], sessionId: string): ResumeArgvResult;
   /**
@@ -85,4 +97,9 @@ export interface AgentAdapter {
    * that process and folder. Read-only; a failing remote run rejects.
    */
   confirmResumed(terminal: HcTerminal, expected: ResumeExpectation, remote: RemoteRun): Promise<ResumeConfirmation>;
+  /**
+   * Optional agent-specific idle verification right before stopping the source terminal
+   * (for example, checking that no Pi tool call started in flight during the move).
+   */
+  checkSourceIdle?(terminal: HcTerminal, session: { id: string; transcriptFile: string }): Promise<ResumeConfirmation>;
 }
