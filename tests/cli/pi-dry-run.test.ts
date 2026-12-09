@@ -120,7 +120,7 @@ beforeEach(async () => {
 
   await script(join(bin, "pi"), '[ "$1" = "--version" ] && echo "1.8.0"; exit 0');
 
-  // Fake `hc` answering get, machine ls, server status, and `exec --on=fa-mac-mini` (printenv HOME + stat).
+  // Fake `hc` answering get, machine ls, server status, and `exec --on=fa-mac-mini` (printenv HOME, stat, command -v pi).
   const remoteHandler = `
 const args = process.argv.slice(2);
 const rest = args.slice(args.indexOf("--") + 1);
@@ -128,6 +128,10 @@ const b64 = (s) => Buffer.from(s).toString("base64");
 const reply = (code, out, err) => process.stdout.write(JSON.stringify({ code, stdout: b64(out), stderr: b64(err), timed_out: false, truncated: false }) + "\\n");
 if (rest[0] === "printenv" && rest[1] === "HOME") {
   reply(0, ${JSON.stringify(`${remoteHome}\n`)}, "");
+} else if (rest[0] === "sh" && rest[1] === "-c" && rest[2] === 'command -v "$1"' && rest[4] === "pi") {
+  const destPi = process.env.FAKE_DEST_PI ?? "/opt/homebrew/bin/pi";
+  if (destPi === "") reply(1, "", "");
+  else reply(0, destPi + "\\n", "");
 } else if (rest[0] === "stat") {
   reply(1, "", "stat: No such file or directory\\n");
 } else {
@@ -166,7 +170,7 @@ describe("Pi --dry-run CLI", () => {
     expect(textRun.stdout).toContain(encodePiSessionDir(join(remoteHome, "GithubProjects", "wabot-v4-master")));
     expect(textRun.stdout).toContain("credentials not copied");
     expect(textRun.stdout).toContain(
-      `resume      pi --model antigravity/gemini-4-neon --thinking xhigh --session ${SESSION_ID}`,
+      `resume      /opt/homebrew/bin/pi --model antigravity/gemini-4-neon --thinking xhigh --session ${SESSION_ID}`,
     );
     expect(textRun.stdout).not.toContain("--continue");
     expect(textRun.stdout).toContain("steps");
@@ -177,13 +181,13 @@ describe("Pi --dry-run CLI", () => {
       agent: string;
       credentialsCopied: boolean;
       resume: { argv: string[] };
-      destination: { home: string; cwd: string; configDir: string; transcriptFile: string };
+      destination: { home: string; cwd: string; configDir: string; transcriptFile: string; executable?: string };
       steps: string[];
     };
     expect(parsed.agent).toBe("pi");
     expect(parsed.credentialsCopied).toBe(false);
     expect(parsed.resume.argv).toEqual([
-      "pi",
+      "/opt/homebrew/bin/pi",
       "--model",
       "antigravity/gemini-4-neon",
       "--thinking",
@@ -195,6 +199,7 @@ describe("Pi --dry-run CLI", () => {
       home: remoteHome,
       cwd: join(remoteHome, "GithubProjects", "wabot-v4-master"),
       configDir: join(remoteHome, ".pi", "agent"),
+      executable: "/opt/homebrew/bin/pi",
       transcriptFile: join(
         remoteHome,
         ".pi",
@@ -229,7 +234,19 @@ describe("Pi --dry-run CLI", () => {
     const run = await cli("t1wz", "fa-mac-mini", "--dry-run", "--json");
     expect(run.code).toBe(0);
     const parsed = JSON.parse(run.stdout) as { resume: { argv: string[] } };
-    expect(parsed.resume.argv).toEqual(["pi", "--session", SESSION_ID]);
+    expect(parsed.resume.argv).toEqual(["/opt/homebrew/bin/pi", "--session", SESSION_ID]);
+  });
+
+  it("still prints a readable fallback resume command when destination preview cannot resolve pi yet", async () => {
+    const run = await new Promise<Run>((resolve) => {
+      const env = { PATH: `${bin}:/usr/bin:/bin`, HOME: home, FAKE_STATE: state, FAKE_DEST_PI: "" };
+      execFile(process.execPath, [CLI, "t1wz", "fa-mac-mini", "--dry-run"], { env }, (error, stdout, stderr) => {
+        const code = error === null ? 0 : typeof error.code === "number" ? error.code : -1;
+        resolve({ code, stdout, stderr });
+      });
+    });
+    expect(run.code).toBe(0);
+    expect(run.stdout).toContain(`resume      pi --model antigravity/gemini-4-neon --thinking xhigh --session ${SESSION_ID}`);
   });
 
   it("refuses tool_call_in_flight with exit 3 even if hc status says idle", async () => {

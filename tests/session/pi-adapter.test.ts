@@ -283,10 +283,16 @@ describe("PiAdapter.checkDestination and confirmResumed", () => {
     return { machine: "mini", run: (argv) => Promise.resolve(handler(argv)) };
   }
 
-  it("accepts a destination with matching or newer pi and ~/.pi/agent directory", async () => {
+  const isCommandV = (argv: readonly string[], name = "pi"): boolean =>
+    argv[0] === "sh" && argv[1] === "-c" && argv[2] === 'command -v "$1"' && argv[4] === name;
+
+  it("resolves bare pi to an absolute binary path and accepts matching or newer pi with ~/.pi/agent", async () => {
     const adapter = new PiAdapter(new FakePiMachine(home));
+    const seen: string[][] = [];
     const remote = fakeRemote((argv) => {
-      if (argv[0] === "pi" && argv[1] === "--version") return { code: 0, stdout: "1.8.0\n", stderr: "" };
+      seen.push([...argv]);
+      if (isCommandV(argv, "pi")) return { code: 0, stdout: "/opt/homebrew/bin/pi\n", stderr: "" };
+      if (argv[0] === "/opt/homebrew/bin/pi" && argv[1] === "--version") return { code: 0, stdout: "1.8.0\n", stderr: "" };
       if (argv[0] === "test" && argv[1] === "-d" && argv[2] === "/Users/bob/.pi/agent") return { code: 0, stdout: "", stderr: "" };
       return { code: 1, stdout: "", stderr: "unexpected" };
     });
@@ -295,35 +301,80 @@ describe("PiAdapter.checkDestination and confirmResumed", () => {
       ok: true,
       configDir: "/Users/bob/.pi/agent",
       version: "1.8.0",
+      executable: "/opt/homebrew/bin/pi",
     });
+    // Version check uses the resolved absolute path, never bare `pi`.
+    expect(seen).toContainEqual(["/opt/homebrew/bin/pi", "--version"]);
+    expect(seen).not.toContainEqual(["pi", "--version"]);
   });
 
-  it("refuses older pi, missing pi executable, or missing ~/.pi/agent on destination", async () => {
+  it("refuses unresolved, relative, bare, or malformed pi paths so hc run cannot match a template", async () => {
     const adapter = new PiAdapter(new FakePiMachine(home));
-    const older = fakeRemote((argv) =>
-      argv[0] === "pi" ? { code: 0, stdout: "1.7.0\n", stderr: "" } : { code: 0, stdout: "", stderr: "" },
+
+    const unresolved = fakeRemote((argv) =>
+      isCommandV(argv, "pi") ? { code: 1, stdout: "", stderr: "" } : { code: 1, stdout: "", stderr: "unexpected" },
     );
+    expect(await adapter.checkDestination({ executable: "pi", home: "/Users/bob", sourceVersion: "1.8.0" }, unresolved)).toMatchObject({
+      ok: false,
+      refusal: { reason: "dest_executable_missing" },
+    });
+
+    for (const badResolved of ["./pi\n", "pi\n", "bin/pi\n", "\n", "/opt/homebrew/bin/pi\nextra\n", "/opt/homebrew/bin/\n"]) {
+      const badRemote = fakeRemote((argv) =>
+        isCommandV(argv, "pi") ? { code: 0, stdout: badResolved, stderr: "" } : { code: 0, stdout: "1.8.0\n", stderr: "" },
+      );
+      expect(await adapter.checkDestination({ executable: "pi", home: "/Users/bob", sourceVersion: "1.8.0" }, badRemote)).toMatchObject({
+        ok: false,
+        refusal: { reason: "dest_executable_missing" },
+      });
+    }
+
+    // Relative request executable is refused without executing it.
+    const called: string[][] = [];
+    const neverExec = fakeRemote((argv) => {
+      called.push([...argv]);
+      return { code: 0, stdout: "1.8.0\n", stderr: "" };
+    });
+    expect(await adapter.checkDestination({ executable: "./pi", home: "/Users/bob", sourceVersion: "1.8.0" }, neverExec)).toMatchObject({
+      ok: false,
+      refusal: { reason: "dest_executable_missing" },
+    });
+    expect(called).toEqual([]);
+  });
+
+  it("refuses older pi, broken pi executable, or missing ~/.pi/agent on destination", async () => {
+    const adapter = new PiAdapter(new FakePiMachine(home));
+    const older = fakeRemote((argv) => {
+      if (isCommandV(argv, "pi")) return { code: 0, stdout: "/opt/homebrew/bin/pi\n", stderr: "" };
+      if (argv[0] === "/opt/homebrew/bin/pi") return { code: 0, stdout: "1.7.0\n", stderr: "" };
+      return { code: 0, stdout: "", stderr: "" };
+    });
     expect(await adapter.checkDestination({ executable: "pi", home: "/Users/bob", sourceVersion: "1.8.0" }, older)).toMatchObject({
       ok: false,
       refusal: { reason: "dest_agent_older" },
     });
 
-    const missingBin = fakeRemote(() => ({ code: 127, stdout: "", stderr: "pi: not found" }));
-    expect(await adapter.checkDestination({ executable: "pi", home: "/Users/bob", sourceVersion: "1.8.0" }, missingBin)).toMatchObject({
+    const brokenBin = fakeRemote((argv) => {
+      if (isCommandV(argv, "pi")) return { code: 0, stdout: "/opt/homebrew/bin/pi\n", stderr: "" };
+      return { code: 127, stdout: "", stderr: "pi: not found" };
+    });
+    expect(await adapter.checkDestination({ executable: "pi", home: "/Users/bob", sourceVersion: "1.8.0" }, brokenBin)).toMatchObject({
       ok: false,
       refusal: { reason: "dest_executable_missing" },
     });
 
-    const missingDir = fakeRemote((argv) =>
-      argv[0] === "pi" ? { code: 0, stdout: "1.8.0\n", stderr: "" } : { code: 1, stdout: "", stderr: "" },
-    );
+    const missingDir = fakeRemote((argv) => {
+      if (isCommandV(argv, "pi")) return { code: 0, stdout: "/opt/homebrew/bin/pi\n", stderr: "" };
+      if (argv[0] === "/opt/homebrew/bin/pi") return { code: 0, stdout: "1.8.0\n", stderr: "" };
+      return { code: 1, stdout: "", stderr: "" };
+    });
     expect(await adapter.checkDestination({ executable: "pi", home: "/Users/bob", sourceVersion: "1.8.0" }, missingDir)).toMatchObject({
       ok: false,
       refusal: { reason: "dest_profile_missing" },
     });
   });
 
-  it("confirms a resumed Pi terminal via --session argv and remote header check (with or without pi.session label)", async () => {
+  it("confirms a resumed Pi terminal launched with an absolute pi path, node foreground, and OSC 7501 app=pi", async () => {
     const adapter = new PiAdapter(new FakePiMachine(home));
     const destCwd = "/Users/bob/GithubProjects/app";
     const destConfigDir = "/Users/bob/.pi/agent";
@@ -337,13 +388,23 @@ describe("PiAdapter.checkDestination and confirmResumed", () => {
 
     const destTerminal = piTerminal({
       address: "mini/t9",
-      argv: ["pi", "--session", ID],
+      argv: ["/opt/homebrew/bin/pi", "--model", "anthropic/claude-sonnet-4-5", "--session", ID],
       cwd: destCwd,
-      foreground: { argv: ["pi"], cwd: destCwd, pid: 55 },
+      status: { app: "pi", state: "idle" },
+      foreground: { argv: ["/opt/homebrew/opt/node/bin/node", "/opt/homebrew/bin/pi"], cwd: destCwd, pid: 55 },
     });
 
     expect(
       await adapter.confirmResumed(destTerminal, { sessionId: ID, configDir: destConfigDir, sessionFile: destFile }, remote),
+    ).toEqual({ ok: true });
+
+    // Also succeeds when the destination terminal carries the live pi.session label.
+    const labeledDest = piTerminal({
+      ...destTerminal,
+      labels: { "pi.session": destFile },
+    });
+    expect(
+      await adapter.confirmResumed(labeledDest, { sessionId: ID, configDir: destConfigDir, sessionFile: destFile }, remote),
     ).toEqual({ ok: true });
 
     // Mismatched session id in header fails confirmation.

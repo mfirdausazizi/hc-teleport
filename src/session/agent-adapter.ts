@@ -57,7 +57,7 @@ export type DestinationRequest = {
 };
 
 export type DestinationResult =
-  | { ok: true; configDir: string; version: string }
+  | { ok: true; configDir: string; version: string; executable?: string }
   | { ok: false; refusal: DestinationRefusal };
 
 export type ResumeExpectation = {

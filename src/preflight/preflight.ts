@@ -13,6 +13,7 @@ export type PreflightResult =
         home: string;
         configDir: string;
         version: string;
+        executable?: string;
         cwd?: string;
         repoRoot?: string;
       };
@@ -151,5 +152,13 @@ async function checkAgent(
     remote,
   );
   if (!checked.ok) return checked;
-  return { ok: true, destination: { home, configDir: checked.configDir, version: checked.version } };
+  return {
+    ok: true,
+    destination: {
+      home,
+      configDir: checked.configDir,
+      version: checked.version,
+      ...(checked.executable === undefined ? {} : { executable: checked.executable }),
+    },
+  };
 }

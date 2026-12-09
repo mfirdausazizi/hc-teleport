@@ -32,6 +32,7 @@ type Version = readonly [number, number, number];
 const VERSION_TIMEOUT_S = 15;
 const READ_RANGE_BYTES = 1024 * 1024;
 const READ_RANGE_TIMEOUT_S = 120;
+const UNSAFE_EXECUTABLE = /[\r\n\0]/;
 
 function refuse(reason: AdapterRefusalReason, detail: string): Refusal {
   return { ok: false, refusal: { reason, detail } };
@@ -39,6 +40,46 @@ function refuse(reason: AdapterRefusalReason, detail: string): Refusal {
 
 function refuseDestination(reason: DestinationRefusalReason, detail: string): DestinationRefusal {
   return { ok: false, refusal: { reason, detail } };
+}
+
+/**
+ * Resolves `executable` to an absolute POSIX path on `remote` using its own PATH.
+ * `hc run` treats a bare `argv[0]` matching a template name (such as `pi`) as a template
+ * invocation rather than a program, so Pi launches always require an absolute binary path.
+ */
+export async function resolvePiExecutable(
+  executable: string,
+  remote: RemoteRun,
+): Promise<{ ok: true; path: string } | DestinationRefusal> {
+  if (executable === "" || UNSAFE_EXECUTABLE.test(executable)) {
+    return refuseDestination("dest_executable_missing", `invalid Pi executable name ${JSON.stringify(executable)} for ${remote.machine}`);
+  }
+  if (posix.isAbsolute(executable)) {
+    if (executable.endsWith("/")) {
+      return refuseDestination("dest_executable_missing", `${executable} on ${remote.machine} is not a binary file path`);
+    }
+    return { ok: true, path: executable };
+  }
+  if (executable.includes("/") || executable.startsWith("-") || /\s/.test(executable)) {
+    return refuseDestination(
+      "dest_executable_missing",
+      `${executable} is not an absolute path or bare binary name on ${remote.machine}; an absolute binary path is required so hc run does not match a template`,
+    );
+  }
+  // Compile-time constant script; `executable` is passed strictly as positional $1 (never interpolated).
+  const looked = await remote.run(["sh", "-c", 'command -v "$1"', "_", executable]);
+  if (looked.code !== 0) {
+    const why = looked.stderr.trim() || `exit ${String(looked.code)}`;
+    return refuseDestination("dest_executable_missing", `could not resolve ${executable} on ${remote.machine}: ${why}`);
+  }
+  const candidate = looked.stdout.replace(/\r?\n$/, "");
+  if (candidate === "" || UNSAFE_EXECUTABLE.test(candidate) || !posix.isAbsolute(candidate) || candidate.endsWith("/")) {
+    return refuseDestination(
+      "dest_executable_missing",
+      `${executable} on ${remote.machine} resolved to ${JSON.stringify(candidate)}, which is not an absolute binary path (required so hc run does not match a template)`,
+    );
+  }
+  return { ok: true, path: candidate };
 }
 
 function parseVersion(text: string): Version | undefined {
@@ -202,7 +243,11 @@ export class PiAdapter implements AgentAdapter {
   }
 
   async checkDestination(request: DestinationRequest, remote: RemoteRun): Promise<DestinationResult> {
-    const { executable, home } = request;
+    const { home } = request;
+    const resolved = await resolvePiExecutable(request.executable, remote);
+    if (!resolved.ok) return resolved;
+    const executable = resolved.path;
+
     const printed = await remote.run([executable, "--version"]);
     if (printed.code !== 0) {
       const why = printed.stderr.trim() || `exit ${String(printed.code)}`;
@@ -235,7 +280,7 @@ export class PiAdapter implements AgentAdapter {
         `${executable} on ${remote.machine} is ${version.join(".")}, older than the source's ${source.join(".")}`,
       );
     }
-    return { ok: true, configDir, version: version.join(".") };
+    return { ok: true, configDir, version: version.join("."), executable };
   }
 
   async confirmResumed(

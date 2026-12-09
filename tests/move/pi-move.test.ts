@@ -21,10 +21,11 @@ const execReply = (over: Record<string, unknown> = {}, stdout = "", stderr = "")
   JSON.stringify({ code: 0, ms: 1, signal: null, stderr: b64(stderr), stdout: b64(stdout), timed_out: false, truncated: false, ...over });
 
 describe("Pi preflight with differing home paths", () => {
-  it("resolves destination repo under destHome when sourceHome differs", async () => {
+  it("resolves destination repo under destHome and resolves the absolute destination pi binary", async () => {
     const sourceCwd = "/Users/alice/GithubProjects/app/packages/web";
     const destCwd = "/Users/bob/GithubProjects/app/packages/web";
     const destTop = "/Users/bob/GithubProjects/app";
+    const destPi = "/opt/homebrew/bin/pi";
     const argvs: string[][] = [];
 
     const hc: Pick<Hc, "exec"> = {
@@ -32,7 +33,10 @@ describe("Pi preflight with differing home paths", () => {
         argvs.push([...argv]);
         if (argv[0] === "printenv" && argv[1] === "HOME") return Promise.resolve({ code: 0, stdout: "/Users/bob\n", stderr: "" });
         if (argv[0] === "git" && argv[2] === destCwd) return Promise.resolve({ code: 0, stdout: `${destTop}\n`, stderr: "" });
-        if (argv[0] === "pi" && argv[1] === "--version") return Promise.resolve({ code: 0, stdout: "1.8.0\n", stderr: "" });
+        if (argv[0] === "sh" && argv[1] === "-c" && argv[2] === 'command -v "$1"' && argv[4] === "pi") {
+          return Promise.resolve({ code: 0, stdout: `${destPi}\n`, stderr: "" });
+        }
+        if (argv[0] === destPi && argv[1] === "--version") return Promise.resolve({ code: 0, stdout: "1.8.0\n", stderr: "" });
         if (argv[0] === "test" && argv[1] === "-d" && argv[2] === "/Users/bob/.pi/agent") {
           return Promise.resolve({ code: 0, stdout: "", stderr: "" });
         }
@@ -71,11 +75,57 @@ describe("Pi preflight with differing home paths", () => {
         home: "/Users/bob",
         configDir: "/Users/bob/.pi/agent",
         version: "1.8.0",
+        executable: destPi,
         cwd: destCwd,
         repoRoot: destTop,
       },
     });
     expect(argvs.some((argv) => argv[0] === "git" && argv[2] === destCwd)).toBe(true);
+    expect(argvs).toContainEqual(["sh", "-c", 'command -v "$1"', "_", "pi"]);
+    expect(argvs).toContainEqual([destPi, "--version"]);
+  });
+
+  it.each([
+    { label: "unresolved", reply: { code: 1, stdout: "", stderr: "" } },
+    { label: "relative path", reply: { code: 0, stdout: "./pi\n", stderr: "" } },
+    { label: "bare name", reply: { code: 0, stdout: "pi\n", stderr: "" } },
+  ])("refuses preflight when destination pi is $label", async ({ reply }) => {
+    const sourceCwd = "/Users/alice/GithubProjects/app";
+    const destCwd = "/Users/bob/GithubProjects/app";
+    const hc: Pick<Hc, "exec"> = {
+      exec: (argv: readonly string[]): Promise<HcExecResult> => {
+        if (argv[0] === "printenv" && argv[1] === "HOME") return Promise.resolve({ code: 0, stdout: "/Users/bob\n", stderr: "" });
+        if (argv[0] === "git" && argv[2] === destCwd) return Promise.resolve({ code: 0, stdout: `${destCwd}\n`, stderr: "" });
+        if (argv[0] === "sh" && argv[1] === "-c" && argv[2] === 'command -v "$1"' && argv[4] === "pi") {
+          return Promise.resolve(reply);
+        }
+        return Promise.resolve({ code: 1, stdout: "", stderr: "unexpected" });
+      },
+    };
+    const run: Runner = () => Promise.resolve(`${sourceCwd}\n`);
+    const adapter = new PiAdapter(new LocalMachine());
+
+    const result = await preflight(
+      {
+        machine: "fa-mac-mini",
+        plan: {
+          terminal: "t1wz",
+          source: "local",
+          machine: "fa-mac-mini",
+          cwd: sourceCwd,
+          session: { id: ID, configDir: "/Users/alice/.pi/agent", version: "1.8.0" },
+          transcript: { file: `/Users/alice/.pi/agent/sessions/${encodePiSessionDir(sourceCwd)}/2026-12-09_${ID}.jsonl` },
+          resume: { argv: ["pi", "--session", ID] },
+          relocate: false,
+          adapter,
+          agent: "pi",
+          sourceHome: "/Users/alice",
+        },
+      },
+      { hc, run, adapter },
+    );
+
+    expect(result).toMatchObject({ ok: false, refusal: { reason: "dest_executable_missing" } });
   });
 });
 
@@ -252,6 +302,7 @@ describe("Pi moveSession orchestration with differing home paths and mid-move in
 
     const sourceCwd = "/Users/alice/GithubProjects/app";
     const destCwd = "/Users/bob/GithubProjects/app";
+    const destPi = "/opt/homebrew/bin/pi";
     const sourceFile = `/Users/alice/.pi/agent/sessions/${encodePiSessionDir(sourceCwd)}/2026-12-09_${ID}.jsonl`;
     const destFile = `/Users/bob/.pi/agent/sessions/${encodePiSessionDir(destCwd)}/2026-12-09_${ID}.jsonl`;
 
@@ -266,7 +317,7 @@ describe("Pi moveSession orchestration with differing home paths and mid-move in
       cwd: sourceCwd,
       session: { id: ID, configDir: "/Users/alice/.pi/agent", version: "1.8.0" },
       transcript: { file: sourceFile },
-      resume: { argv: ["pi", "--session", ID] },
+      resume: { argv: ["pi", "--model", "anthropic/claude-sonnet-4-5", "--session", ID] },
       relocate: false,
       adapter,
       agent: "pi",
@@ -296,7 +347,14 @@ describe("Pi moveSession orchestration with differing home paths and mid-move in
     mocks.planSession.mockResolvedValue({ ok: true, plan });
     mocks.preflight.mockResolvedValue({
       ok: true,
-      destination: { home: "/Users/bob", configDir: "/Users/bob/.pi/agent", version: "1.8.0", cwd: destCwd, repoRoot: destCwd },
+      destination: {
+        home: "/Users/bob",
+        configDir: "/Users/bob/.pi/agent",
+        version: "1.8.0",
+        executable: destPi,
+        cwd: destCwd,
+        repoRoot: destCwd,
+      },
     });
     mocks.carryGit.mockResolvedValue(carriedGit);
     mocks.carryTranscript.mockResolvedValue(carriedTranscript);
@@ -304,15 +362,34 @@ describe("Pi moveSession orchestration with differing home paths and mid-move in
     mocks.undoTranscriptCarry.mockResolvedValue(undefined);
     mocks.parkSource.mockResolvedValue({ parked: true });
 
+    // Simulate hc's template capture: any bare argv[0] matching an hc template name (`pi`) fails the test.
+    const templates = new Set(["pi"]);
+    let templateCaptured = false;
+    let launchedArgv: readonly string[] | undefined;
+
     const hc = {
       terminal: vi.fn((address: string) =>
         Promise.resolve(
           address === "t1wz"
             ? { address, state: "live", status: { state: "idle", app: "pi" } }
-            : { address, state: "live", foreground: { argv: ["pi"], cwd: destCwd, pid: 70 } },
+            : {
+                address,
+                argv: launchedArgv ?? [],
+                cwd: destCwd,
+                state: "live",
+                status: { state: "idle", app: "pi" },
+                foreground: { argv: ["/opt/homebrew/opt/node/bin/node", destPi], cwd: destCwd, pid: 70 },
+              },
         ),
       ),
-      run: vi.fn().mockResolvedValue("fa-mac-mini/t9"),
+      run: vi.fn((argv: readonly string[]) => {
+        launchedArgv = argv;
+        if (templates.has(argv[0] ?? "")) {
+          templateCaptured = true;
+          return Promise.reject(new Error(`hc template ${argv[0] ?? ""} captured resume launch`));
+        }
+        return Promise.resolve("fa-mac-mini/t9");
+      }),
       wait: vi.fn().mockResolvedValue({ kind: "stopped", status: "idle" }),
       kill: vi.fn().mockResolvedValue({ address: "t1wz", state: "finished" }),
       exec: vi.fn(),
@@ -324,6 +401,7 @@ describe("Pi moveSession orchestration with differing home paths and mid-move in
     );
 
     expect(outcome).toEqual({ status: "moved", plan, destination: "fa-mac-mini/t9", parked: { parked: true } });
+    expect(templateCaptured).toBe(false);
     expect(mocks.carryGit).toHaveBeenCalledWith(
       { cwd: sourceCwd, destCwd, destRoot: destCwd, machine: "fa-mac-mini", id: ID },
       expect.anything(),
@@ -349,13 +427,66 @@ describe("Pi moveSession orchestration with differing home paths and mid-move in
       "/Users/bob",
     );
     expect(JSON.parse(sampleRewritten.text.trim())).toMatchObject({ cwd: destCwd });
-    expect(hc.run).toHaveBeenCalledWith(["pi", "--session", ID], { on: "fa-mac-mini", cwd: destCwd, keep: true });
+    expect(hc.run).toHaveBeenCalledWith([destPi, "--model", "anthropic/claude-sonnet-4-5", "--session", ID], {
+      on: "fa-mac-mini",
+      cwd: destCwd,
+      keep: true,
+    });
+    expect(launchedArgv?.[0]?.startsWith("/")).toBe(true);
     expect(confirmResumed).toHaveBeenCalledWith(
       expect.objectContaining({ address: "fa-mac-mini/t9" }),
       { sessionId: ID, configDir: "/Users/bob/.pi/agent", sessionFile: destFile },
       expect.objectContaining({ machine: "fa-mac-mini" }),
     );
     expect(checkSourceIdle).toHaveBeenCalledTimes(1);
+
+    // Defense in depth: missing or relative executable refuses before calling hc.run and rolls back cleanly.
+    hc.run.mockClear();
+    mocks.preflight.mockResolvedValueOnce({
+      ok: true,
+      destination: { home: "/Users/bob", configDir: "/Users/bob/.pi/agent", version: "1.8.0", executable: "./pi", cwd: destCwd, repoRoot: destCwd },
+    });
+    const refusedRelative = await moveSession(
+      { terminal: "t1wz", machine: "fa-mac-mini", timeoutSeconds: 120 },
+      { hc: hc as unknown as Hc, run: vi.fn(), home: "/Users/alice" },
+    );
+    expect(refusedRelative).toMatchObject({ status: "rolled_back", reason: "dest_executable_missing" });
+    expect(hc.run).not.toHaveBeenCalled();
+
+    // Shared-disk relocate + backToSource rollback resolves absolute pi paths on BOTH destination and source.
+    hc.run.mockClear();
+    const sourcePi = "/Users/alice/.local/bin/pi";
+    const relocatePlan: SessionPlan = { ...plan, relocate: true };
+    mocks.planSession.mockResolvedValueOnce({ ok: true, plan: relocatePlan });
+    mocks.preflight.mockResolvedValueOnce({
+      ok: true,
+      destination: { home: "/Users/bob", configDir: "/Users/bob/.pi/agent", version: "1.8.0", executable: destPi },
+    });
+    confirmResumed.mockResolvedValueOnce({ ok: false, refusal: { reason: "session_mismatch", detail: "wrong id" } });
+    confirmResumed.mockResolvedValueOnce({ ok: true });
+    hc.exec.mockImplementation((argv: readonly string[], options?: HcExecOptions) => {
+      if (argv[0] === "herdr-wake") return Promise.resolve({ code: 0, stdout: "", stderr: "" });
+      if (argv[0] === "sh" && argv[2] === 'command -v "$1"' && argv[4] === "pi" && options?.on === undefined) {
+        return Promise.resolve({ code: 0, stdout: `${sourcePi}\n`, stderr: "" });
+      }
+      return Promise.resolve({ code: 1, stdout: "", stderr: "unexpected" });
+    });
+
+    const relocatedRollback = await moveSession(
+      { terminal: "t1wz", machine: "fa-mac-mini", timeoutSeconds: 120 },
+      { hc: hc as unknown as Hc, run: vi.fn(), home: "/Users/alice" },
+    );
+    expect(relocatedRollback).toMatchObject({ status: "rolled_back", reason: "not_resumed" });
+    expect(hc.run).toHaveBeenNthCalledWith(1, [destPi, "--model", "anthropic/claude-sonnet-4-5", "--session", ID], {
+      on: "fa-mac-mini",
+      cwd: sourceCwd,
+      keep: true,
+    });
+    expect(hc.run).toHaveBeenNthCalledWith(2, [sourcePi, "--model", "anthropic/claude-sonnet-4-5", "--session", ID], {
+      cwd: sourceCwd,
+      keep: true,
+    });
+    expect(templateCaptured).toBe(false);
 
     // Mid-move in-flight tool call triggers full rollback and leaves source running.
     hc.kill.mockClear();

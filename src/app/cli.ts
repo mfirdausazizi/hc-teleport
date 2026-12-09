@@ -37,7 +37,7 @@ const MAX_WAIT_S = 3600;
 function piSteps(plan: SessionPlan): readonly string[] {
   if (plan.relocate) {
     return [
-      "preflight (check git repo, pi version, ~/.pi/agent)",
+      "preflight (check git repo, resolve absolute pi path & version, ~/.pi/agent)",
       "verify source idle and no tool calls in flight",
       "stop source terminal",
       "resume in new hc terminal (--keep)",
@@ -49,7 +49,7 @@ function piSteps(plan: SessionPlan): readonly string[] {
       ? ` (rewrite header cwd & encoded dir: ${plan.sourceHome} -> ${plan.destination.home})`
       : "";
   return [
-    "preflight (check git repo, pi version, ~/.pi/agent)",
+    "preflight (check git repo, resolve absolute pi path & version, ~/.pi/agent)",
     "carry git commits, staged, unstaged, untracked via refs/hc-teleport/<id>/*",
     `carry Pi session JSONL${rewriteNote}; credentials (auth.json, keys, tokens) are never copied`,
     "resume in new hc terminal (--keep)",
@@ -57,6 +57,11 @@ function piSteps(plan: SessionPlan): readonly string[] {
     "verify source still idle and no tool calls in flight",
     "stop source terminal and park source checkout",
   ];
+}
+
+function piPlannedResumeArgv(plan: SessionPlan): readonly string[] {
+  const executable = plan.destination?.executable;
+  return executable !== undefined ? [executable, ...plan.resume.argv.slice(1)] : plan.resume.argv;
 }
 
 function renderPlan(plan: SessionPlan): string {
@@ -69,6 +74,7 @@ function renderPlan(plan: SessionPlan): string {
             `dest cwd    ${plan.destination.cwd}`,
             `dest file   ${plan.destination.transcriptFile}`,
           ];
+    const resumeArgv = piPlannedResumeArgv(plan);
     return [
       `agent       pi`,
       `terminal    ${plan.terminal}`,
@@ -80,7 +86,7 @@ function renderPlan(plan: SessionPlan): string {
       `config dir  ${plan.session.configDir}`,
       `transcript  ${plan.transcript.file}`,
       `credentials not copied (authenticate target separately; see README)`,
-      `resume      ${plan.resume.argv.map(shellQuote).join(" ")}`,
+      `resume      ${resumeArgv.map(shellQuote).join(" ")}`,
       `relocate    ${String(plan.relocate)}`,
       `steps`,
       ...piSteps(plan).map((step, index) => `  ${String(index + 1)}. ${step}`),
@@ -116,6 +122,7 @@ function jsonPlan(plan: SessionPlan): unknown {
   if (plan.agent !== "pi") return base;
   return {
     ...base,
+    resume: { argv: piPlannedResumeArgv(plan) },
     agent: "pi",
     credentialsCopied: false,
     ...(plan.destination === undefined ? {} : { destination: plan.destination }),

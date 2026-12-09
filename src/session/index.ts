@@ -3,7 +3,7 @@ import type { Hc, HcMachine as HcListedMachine, HcTerminal } from "../platform/h
 import { HcMachine, LocalMachine, type Machine } from "../platform/machine.ts";
 import type { AdapterRefusalReason, AgentAdapter, AgentSession, ResumeArgvResult } from "./agent-adapter.ts";
 import { ClaudeAdapter } from "./claude-adapter.ts";
-import { PiAdapter } from "./pi-adapter.ts";
+import { PiAdapter, resolvePiExecutable } from "./pi-adapter.ts";
 import { unwrapPiArgv } from "./pi-resume-argv.ts";
 import { rewritePathPrefix, rewritePiSessionPath } from "./pi-transcript.ts";
 
@@ -12,6 +12,7 @@ export type PlannedDestination = {
   cwd: string;
   configDir: string;
   transcriptFile: string;
+  executable?: string;
 };
 
 export type SessionPlan = {
@@ -182,12 +183,28 @@ async function piDestinationPreview(
   } catch {
     return { sourceHome };
   }
+  let executable: string | undefined;
+  try {
+    const resolved = await resolvePiExecutable("pi", {
+      machine: destMachine.name,
+      run: (argv) => destMachine.exec(argv),
+    });
+    if (resolved.ok) executable = resolved.path;
+  } catch {
+    // Best-effort preview only; preflight enforces absolute binary resolution before a move.
+  }
   const destConfigDir = posix.join(destHome, ".pi", "agent");
   const destCwd = rewritePathPrefix(cwd, sourceHome, destHome);
   const destTranscriptFile = rewritePiSessionPath(transcriptFile, configDir, destConfigDir, cwd, sourceHome, destHome);
   return {
     sourceHome,
-    destination: { home: destHome, cwd: destCwd, configDir: destConfigDir, transcriptFile: destTranscriptFile },
+    destination: {
+      home: destHome,
+      cwd: destCwd,
+      configDir: destConfigDir,
+      transcriptFile: destTranscriptFile,
+      ...(executable === undefined ? {} : { executable }),
+    },
   };
 }
 

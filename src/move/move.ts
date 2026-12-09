@@ -1,9 +1,11 @@
+import { posix } from "node:path";
 import { carryGit, parkSource, undoGitCarry } from "../git-carry/index.ts";
 import { HcError, type Hc, type HcTerminal, type HcWaitOutcome } from "../platform/hc.ts";
 import { HcMachine, MachineError } from "../platform/machine.ts";
 import type { Runner } from "../platform/process.ts";
 import type { RemoteRun } from "../session/agent-adapter.ts";
 import { planSession, type SessionPlan } from "../session/index.ts";
+import { resolvePiExecutable } from "../session/pi-adapter.ts";
 import { rewritePiSessionPath, rewritePiTranscript } from "../session/pi-transcript.ts";
 import { preflight } from "../preflight/index.ts";
 import { carryTranscript, TranscriptCarryError, TranscriptPutBackError, undoTranscriptCarry } from "../transcript-carry/index.ts";
@@ -85,7 +87,7 @@ export async function moveSession(
   const { plan } = planned;
   const checked = await preflight({ plan, machine }, { hc: deps.hc, run: deps.run, adapter: plan.adapter });
   if (!checked.ok) return { status: "refused", refusal: checked.refusal };
-  if (plan.relocate) return relocateSession(plan, request.timeoutSeconds, deps);
+  if (plan.relocate) return relocateSession(plan, checked.destination, request.timeoutSeconds, deps);
 
   const source = remoteSource(plan);
   const sourceHome = source === undefined ? deps.home : await new HcMachine(source, deps.hc).home();
@@ -131,7 +133,12 @@ export async function moveSession(
  * source is checked idle and stopped; the core's herdr-wake record is forgotten (a failed forget is reported, not
  * undone); then the session resumes on the destination, and on the source again when the destination does not come up.
  */
-async function relocateSession(plan: SessionPlan, timeoutSeconds: number, deps: MoveDeps): Promise<MoveOutcome> {
+async function relocateSession(
+  plan: SessionPlan,
+  dest: { executable?: string },
+  timeoutSeconds: number,
+  deps: MoveDeps,
+): Promise<MoveOutcome> {
   try {
     await requireSourceIdle(plan, deps.hc);
   } catch (error) {
@@ -155,6 +162,7 @@ async function relocateSession(plan: SessionPlan, timeoutSeconds: number, deps: 
         machine: plan.machine,
         cwd: plan.cwd,
         configDir,
+        ...(dest.executable === undefined ? {} : { executable: dest.executable }),
         ...(plan.agent === "pi" ? { sessionFile: plan.transcript.file } : {}),
         timeoutSeconds,
         onStarted: (address) => void (started = address),
@@ -208,12 +216,23 @@ async function backToSource(
     }
   }
   try {
+    let sourceExecutable: string | undefined;
+    if (plan.agent === "pi") {
+      const place = machine === "local" ? {} : { on: machine };
+      const resolved = await resolvePiExecutable(plan.resume.argv[0] ?? "pi", {
+        machine,
+        run: (argv) => deps.hc.exec(argv, place),
+      });
+      if (!resolved.ok) throw new DidNotComeUp(resolved.refusal.reason, resolved.refusal.detail);
+      sourceExecutable = resolved.path;
+    }
     const resumedAt = await resumeOn(
       plan,
       {
         machine,
         cwd: plan.cwd,
         configDir: plan.session.configDir,
+        ...(sourceExecutable === undefined ? {} : { executable: sourceExecutable }),
         ...(plan.agent === "pi" ? { sessionFile: plan.transcript.file } : {}),
         timeoutSeconds,
         onStarted: () => undefined,
@@ -231,6 +250,17 @@ export function shellQuote(token: string): string {
   return /^[\w@%+=:,./-]+$/.test(token) ? token : `'${token.replaceAll("'", `'\\''`)}'`;
 }
 
+/** Replaces bare `pi` with the destination's resolved absolute binary path so `hc run` never matches an `hc` template. */
+function resolvePiLaunchArgv(argv: readonly string[], executable: string | undefined, machine: string): readonly string[] {
+  if (executable === undefined || !posix.isAbsolute(executable) || /[\r\n\0]/.test(executable) || executable.endsWith("/")) {
+    throw new DidNotComeUp(
+      "dest_executable_missing",
+      `no absolute pi binary path resolved on ${machine}; refusing to launch ${JSON.stringify(argv[0] ?? "")} because hc run treats bare template names as templates`,
+    );
+  }
+  return [executable, ...argv.slice(1)];
+}
+
 /** Resumes the plan's session on a machine, waits until it is idle and confirms it; resolves with the new terminal. */
 async function resumeOn(
   plan: SessionPlan,
@@ -238,18 +268,20 @@ async function resumeOn(
     machine: string;
     cwd: string;
     configDir: string;
+    executable?: string;
     sessionFile?: string;
     timeoutSeconds: number;
     onStarted: (address: string) => void;
   },
   deps: MoveDeps,
 ): Promise<string> {
-  const { machine, cwd, configDir, sessionFile, timeoutSeconds, onStarted } = target;
+  const { machine, cwd, configDir, executable, sessionFile, timeoutSeconds, onStarted } = target;
   const { hc } = deps;
   // hc runs on the Mac when no machine is named, with the PATH its terminals start with; `local` is never a name it knows.
   const place = machine === "local" ? {} : { on: machine };
   const deadline = Date.now() + timeoutSeconds * 1000;
-  const address = await hc.run(plan.resume.argv, { ...place, cwd, keep: true });
+  const launchArgv = plan.agent === "pi" ? resolvePiLaunchArgv(plan.resume.argv, executable, machine) : plan.resume.argv;
+  const address = await hc.run(launchArgv, { ...place, cwd, keep: true });
   onStarted(address);
   await waitUntilStopped(hc, address, deadline);
   const remote: RemoteRun = { machine, run: (argv) => hc.exec(argv, place) };
@@ -300,7 +332,7 @@ async function park(git: Extract<Carried, { status: "carried" }>, deps: MoveDeps
 
 async function comeUp(
   plan: SessionPlan,
-  ends: { dest: { home: string; configDir: string }; destCwd: string; sourceHome: string },
+  ends: { dest: { home: string; configDir: string; executable?: string }; destCwd: string; sourceHome: string },
   timeoutSeconds: number,
   written: Written,
   deps: MoveDeps,
@@ -336,6 +368,7 @@ async function comeUp(
       machine: plan.machine,
       cwd: destCwd,
       configDir: dest.configDir,
+      ...(dest.executable === undefined ? {} : { executable: dest.executable }),
       ...(piDestFile === undefined ? {} : { sessionFile: piDestFile }),
       timeoutSeconds,
       onStarted: (address) => void (written.address = address),
