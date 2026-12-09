@@ -25,15 +25,30 @@ export type MoveDeps = {
 type Reason = { reason: string; detail: string };
 export type Forget = "done" | "failed" | "not_recorded";
 
+export type LabelCarryReport = {
+  /** Labels successfully set on the destination terminal (via `hc run --label` or `hc label`). */
+  applied: Readonly<Record<string, string>>;
+  /** Non-fatal warnings from label application or collision skipping; never fail or roll back a move. */
+  warnings: readonly string[];
+};
+
 export type MoveOutcome =
   /** The destination runs the session and the source is stopped; `parked` says whether the source checkout was reset. */
-  | { status: "moved"; plan: SessionPlan; destination: string; parked: Parked; relocated?: undefined }
+  | { status: "moved"; plan: SessionPlan; destination: string; parked: Parked; relocated?: undefined; labels?: LabelCarryReport }
   /**
    * A session on a disk both machines share was stopped on the source and resumed on the destination. `forget` is
    * `done` when the core's herdr-wake record was removed, `failed` (with `forgetDetail`) when removing it did not
    * work, and `not_recorded` for a source on an hc machine, which herdr-wake does not record.
    */
-  | { status: "moved"; plan: SessionPlan; relocated: true; destination: string; forget: Forget; forgetDetail?: string }
+  | {
+      status: "moved";
+      plan: SessionPlan;
+      relocated: true;
+      destination: string;
+      forget: Forget;
+      forgetDetail?: string;
+      labels?: LabelCarryReport;
+    }
   /** A relocation could not stop the source terminal, so nothing was resumed elsewhere. */
   | { status: "source_not_stopped"; detail: string }
   /** Nothing changed on either side. */
@@ -112,20 +127,37 @@ export async function moveSession(
   if (git.status === "failed") {
     return rollBack(written, new DidNotComeUp("git_carry_failed", `${git.step}: ${git.detail}`), deps);
   }
-  let destination: string;
+  let resumed: ResumedTerminal;
   try {
-    destination = await comeUp(plan, { dest: checked.destination, destCwd, sourceHome }, request.timeoutSeconds, written, deps);
+    resumed = await comeUp(plan, { dest: checked.destination, destCwd, sourceHome }, request.timeoutSeconds, written, deps);
     await requireSourceIdle(plan, deps.hc);
   } catch (error) {
     return rollBack(written, error, deps);
   }
+  const { address: destination } = resumed;
 
   try {
     await deps.hc.kill(terminal);
   } catch (error) {
     return { status: "source_running", destination, detail: messageOf(error) };
   }
-  return { status: "moved", plan, destination, parked: await park(git, deps) };
+  const postStopLabels = { ...resumed.pendingLabels, ...(plan.labels?.deferred ?? {}) };
+  const labels = await applyPostStopLabels(
+    destination,
+    plan.machine,
+    plan.terminal,
+    postStopLabels,
+    resumed.appliedLabels,
+    resumed.labelWarnings,
+    deps.hc,
+  );
+  return {
+    status: "moved",
+    plan,
+    destination,
+    parked: await park(git, deps),
+    ...(labels === undefined ? {} : { labels }),
+  };
 }
 
 /**
@@ -156,7 +188,7 @@ async function relocateSession(
   const configDir = plan.session.configDir;
   let started: string | undefined;
   try {
-    const destination = await resumeOn(
+    const resumed = await resumeOn(
       plan,
       {
         machine: plan.machine,
@@ -164,12 +196,30 @@ async function relocateSession(
         configDir,
         ...(dest.executable === undefined ? {} : { executable: dest.executable }),
         ...(plan.agent === "pi" ? { sessionFile: plan.transcript.file } : {}),
+        ...(plan.labels === undefined ? {} : { labels: plan.labels.carry }),
         timeoutSeconds,
         onStarted: (address) => void (started = address),
       },
       deps,
     );
-    return { status: "moved", plan, relocated: true, destination, ...forgot };
+    const postStopLabels = { ...resumed.pendingLabels, ...(plan.labels?.deferred ?? {}) };
+    const labels = await applyPostStopLabels(
+      resumed.address,
+      plan.machine,
+      plan.terminal,
+      postStopLabels,
+      resumed.appliedLabels,
+      resumed.labelWarnings,
+      deps.hc,
+    );
+    return {
+      status: "moved",
+      plan,
+      relocated: true,
+      destination: resumed.address,
+      ...forgot,
+      ...(labels === undefined ? {} : { labels }),
+    };
   } catch (error) {
     return backToSource(plan, { cause: error, started, timeoutSeconds }, deps);
   }
@@ -226,7 +276,11 @@ async function backToSource(
       if (!resolved.ok) throw new DidNotComeUp(resolved.refusal.reason, resolved.refusal.detail);
       sourceExecutable = resolved.path;
     }
-    const resumedAt = await resumeOn(
+    const sourceCarryLabels =
+      plan.labels === undefined
+        ? undefined
+        : Object.fromEntries(Object.entries(plan.labels.carry).filter(([key]) => key !== "teleport.from"));
+    const resumed = await resumeOn(
       plan,
       {
         machine,
@@ -234,12 +288,23 @@ async function backToSource(
         configDir: plan.session.configDir,
         ...(sourceExecutable === undefined ? {} : { executable: sourceExecutable }),
         ...(plan.agent === "pi" ? { sessionFile: plan.transcript.file } : {}),
+        ...(sourceCarryLabels === undefined ? {} : { labels: sourceCarryLabels }),
         timeoutSeconds,
         onStarted: () => undefined,
       },
       deps,
     );
-    return { status: "rolled_back", ...reason, resumedAt };
+    const postStopLabels = { ...resumed.pendingLabels, ...(plan.labels?.deferred ?? {}) };
+    await applyPostStopLabels(
+      resumed.address,
+      machine,
+      plan.terminal,
+      postStopLabels,
+      resumed.appliedLabels,
+      resumed.labelWarnings,
+      deps.hc,
+    );
+    return { status: "rolled_back", ...reason, resumedAt: resumed.address };
   } catch (error) {
     return { status: "rollback_failed", relocated: true, cause: `${reason.reason}: ${reason.detail}`, left: [`${stranded} (${messageOf(error)})`] };
   }
@@ -261,6 +326,116 @@ function resolvePiLaunchArgv(argv: readonly string[], executable: string | undef
   return [executable, ...argv.slice(1)];
 }
 
+type ResumedTerminal = {
+  address: string;
+  appliedLabels: Record<string, string>;
+  pendingLabels: Record<string, string>;
+  labelWarnings: string[];
+};
+
+function machineOfAddress(address: string): string {
+  const slash = address.indexOf("/");
+  return slash === -1 ? "local" : address.slice(0, slash);
+}
+
+function sortedRecord(input: Readonly<Record<string, string>>): Readonly<Record<string, string>> {
+  const out: Record<string, string> = {};
+  for (const key of Object.keys(input).sort((a, b) => a.localeCompare(b))) {
+    const value = input[key];
+    if (value !== undefined) out[key] = value;
+  }
+  return out;
+}
+
+/**
+ * Checks whether another live terminal on `destMachine` already carries `name=<nameValue>`
+ * or has `--name` equal to `nameValue`. Best-effort: returns `undefined` if `hc ls` is
+ * unavailable or fails so a listing issue never blocks or rolls back the move.
+ */
+async function findLiveNameCollision(
+  hc: Hc,
+  destMachine: string,
+  destination: string,
+  sourceTerminal: string,
+  nameValue: string,
+): Promise<string | undefined> {
+  if (typeof hc.list !== "function") return undefined;
+  const isOtherOnDest = (t: { address: string; state: string }): boolean =>
+    t.state === "live" && machineOfAddress(t.address) === destMachine && t.address !== destination && t.address !== sourceTerminal;
+  try {
+    const byLabel = await hc.list({ labels: { name: nameValue } });
+    const labelHit = byLabel.find(isOtherOnDest);
+    if (labelHit !== undefined) return labelHit.address;
+  } catch {
+    // Fall through to full list or direct hc label attempt.
+  }
+  try {
+    const allLive = await hc.list();
+    const nameHit = allLive.find(
+      (t) => isOtherOnDest(t) && (t.name === nameValue || t.labels?.["name"] === nameValue),
+    );
+    if (nameHit !== undefined) return nameHit.address;
+  } catch {
+    // Best-effort only.
+  }
+  return undefined;
+}
+
+/**
+ * Applies deferred labels (such as `name`) and any labels retried after `hc run` rejected them.
+ * Labels are metadata: every error is caught and reported as a non-fatal warning, never rolling back the move.
+ */
+async function applyPostStopLabels(
+  destination: string,
+  destMachine: string,
+  sourceTerminal: string,
+  toApply: Readonly<Record<string, string>>,
+  alreadyApplied: Record<string, string>,
+  warnings: string[],
+  hc: Hc,
+): Promise<LabelCarryReport | undefined> {
+  const remaining: Record<string, string> = { ...toApply };
+  const nameValue = remaining["name"];
+  if (nameValue !== undefined) {
+    const conflict = await findLiveNameCollision(hc, destMachine, destination, sourceTerminal, nameValue);
+    if (conflict !== undefined) {
+      warnings.push(`skipped label name=${nameValue}: live terminal ${conflict} on ${destMachine} already uses that name`);
+      delete remaining["name"];
+    }
+  }
+
+  const keys = Object.keys(remaining).sort((a, b) => a.localeCompare(b));
+  if (keys.length > 0) {
+    if (typeof hc.label !== "function") {
+      warnings.push(`could not apply deferred label(s) (${keys.join(", ")}): hc label unavailable`);
+    } else {
+      try {
+        await hc.label(destination, remaining);
+        Object.assign(alreadyApplied, remaining);
+      } catch (batchError) {
+        if (keys.length === 1) {
+          const onlyKey = keys[0] ?? "";
+          warnings.push(`failed to set label ${onlyKey} on ${destination}: ${messageOf(batchError)}`);
+        } else {
+          for (const key of keys) {
+            const value = remaining[key];
+            if (value === undefined) continue;
+            try {
+              await hc.label(destination, { [key]: value });
+              alreadyApplied[key] = value;
+            } catch (singleError) {
+              warnings.push(`failed to set label ${key} on ${destination}: ${messageOf(singleError)}`);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  if (Object.keys(alreadyApplied).length === 0 && warnings.length === 0) return undefined;
+  return { applied: sortedRecord(alreadyApplied), warnings };
+}
+
 /** Resumes the plan's session on a machine, waits until it is idle and confirms it; resolves with the new terminal. */
 async function resumeOn(
   plan: SessionPlan,
@@ -270,18 +445,40 @@ async function resumeOn(
     configDir: string;
     executable?: string;
     sessionFile?: string;
+    labels?: Readonly<Record<string, string>>;
     timeoutSeconds: number;
     onStarted: (address: string) => void;
   },
   deps: MoveDeps,
-): Promise<string> {
-  const { machine, cwd, configDir, executable, sessionFile, timeoutSeconds, onStarted } = target;
+): Promise<ResumedTerminal> {
+  const { machine, cwd, configDir, executable, sessionFile, labels, timeoutSeconds, onStarted } = target;
   const { hc } = deps;
   // hc runs on the Mac when no machine is named, with the PATH its terminals start with; `local` is never a name it knows.
   const place = machine === "local" ? {} : { on: machine };
   const deadline = Date.now() + timeoutSeconds * 1000;
   const launchArgv = plan.agent === "pi" ? resolvePiLaunchArgv(plan.resume.argv, executable, machine) : plan.resume.argv;
-  const address = await hc.run(launchArgv, { ...place, cwd, keep: true });
+
+  const hasImmediateLabels = labels !== undefined && Object.keys(labels).length > 0;
+  const appliedLabels: Record<string, string> = {};
+  const pendingLabels: Record<string, string> = {};
+  const labelWarnings: string[] = [];
+  let address: string;
+  if (hasImmediateLabels) {
+    try {
+      address = await hc.run(launchArgv, { ...place, cwd, keep: true, labels });
+      Object.assign(appliedLabels, labels);
+    } catch (error) {
+      if (error instanceof HcError && (error.kind === "invalid_params" || error.kind === "name_taken")) {
+        labelWarnings.push(`hc run rejected labels (${error.message}); retried launch without labels`);
+        Object.assign(pendingLabels, labels);
+        address = await hc.run(launchArgv, { ...place, cwd, keep: true });
+      } else {
+        throw error;
+      }
+    }
+  } else {
+    address = await hc.run(launchArgv, { ...place, cwd, keep: true });
+  }
   onStarted(address);
   await waitUntilStopped(hc, address, deadline);
   const remote: RemoteRun = { machine, run: (argv) => hc.exec(argv, place) };
@@ -291,7 +488,7 @@ async function resumeOn(
     remote,
   );
   if (!confirmed.ok) throw new DidNotComeUp("not_resumed", `${confirmed.refusal.reason}: ${confirmed.refusal.detail}`);
-  return address;
+  return { address, appliedLabels, pendingLabels, labelWarnings };
 }
 
 /** The hc machine the session moves from, or nothing when it runs on the Mac. */
@@ -336,7 +533,7 @@ async function comeUp(
   timeoutSeconds: number,
   written: Written,
   deps: MoveDeps,
-): Promise<string> {
+): Promise<ResumedTerminal> {
   const { dest, destCwd } = ends;
   const source = remoteSource(plan);
   const isPi = plan.agent === "pi";
@@ -370,6 +567,7 @@ async function comeUp(
       configDir: dest.configDir,
       ...(dest.executable === undefined ? {} : { executable: dest.executable }),
       ...(piDestFile === undefined ? {} : { sessionFile: piDestFile }),
+      ...(plan.labels === undefined ? {} : { labels: plan.labels.carry }),
       timeoutSeconds,
       onStarted: (address) => void (written.address = address),
     },

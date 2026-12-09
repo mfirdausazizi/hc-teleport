@@ -302,3 +302,36 @@ describe("rejects a wrong invocation with exit 2 and nothing on stdout", () => {
     expect(moveSession).not.toHaveBeenCalled();
   });
 });
+
+describe("reports carried labels and non-fatal label warnings on moved outcomes", () => {
+  it("exits 0, includes labels in --json, and prints warnings on stderr without failing the move", async () => {
+    outcomes({
+      status: "moved",
+      plan,
+      destination: "dev-home/t7",
+      parked: { parked: true },
+      labels: {
+        applied: { owner: "neo-grok", "teleport.from": "local/t6c" },
+        warnings: ["skipped label name=worker-1: live terminal dev-home/t4 on dev-home already uses that name"],
+      },
+    });
+
+    const jsonRun = await cli("t6c", "dev-home", "--json");
+    expect(jsonRun.code).toBe(0);
+    expect(JSON.parse(jsonRun.stdout)).toEqual({
+      moved: {
+        terminal: "t6c",
+        machine: "dev-home",
+        session: SESSION_ID,
+        destination: "dev-home/t7",
+        parked: { parked: true },
+        labels: {
+          applied: { owner: "neo-grok", "teleport.from": "local/t6c" },
+          warnings: ["skipped label name=worker-1: live terminal dev-home/t4 on dev-home already uses that name"],
+        },
+      },
+    });
+    expect(jsonRun.stderr).toContain("carried labels: owner, teleport.from");
+    expect(jsonRun.stderr).toContain("warning: skipped label name=worker-1");
+  });
+});

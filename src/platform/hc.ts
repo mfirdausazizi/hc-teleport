@@ -22,6 +22,11 @@ const terminalSchema = z.object({
     .transform((status) => status ?? undefined),
   foreground: processSchema.optional(),
   labels: z.record(z.string(), z.string()).optional(),
+  name: z
+    .string()
+    .nullable()
+    .transform((name) => name ?? undefined)
+    .optional(),
   resume: z
     .union([
       z.array(z.string()).min(1),
@@ -49,6 +54,23 @@ const machineSchema = z
   }));
 
 const machinesSchema = z.object({ machines: z.array(machineSchema) });
+
+const listedTerminalSchema = z.object({
+  address: z.string(),
+  state: z.string(),
+  name: z
+    .string()
+    .nullable()
+    .transform((name) => name ?? undefined)
+    .optional(),
+  labels: z.record(z.string(), z.string()).optional(),
+});
+
+const listSchema = z.object({ terminals: z.array(listedTerminalSchema) });
+const labelResultSchema = z.object({
+  address: z.string().optional(),
+  labels: z.record(z.string(), z.string()).optional(),
+});
 
 const serverStatusSchema = z.object({ core: z.object({ name: z.string().min(1) }) });
 
@@ -103,6 +125,13 @@ export type HcRunOptions = HcPlace & {
   keep?: boolean;
   /** Unique among live terminals: 1 to 32 of a-z, 0-9, `-` and `_`. */
   name?: string;
+  /** Free-form `key=value` labels passed via repeatable `--label=K=V` argv elements. */
+  labels?: Readonly<Record<string, string>>;
+};
+
+export type HcListOptions = {
+  /** Filter to terminals carrying all of these `key=value` labels. */
+  labels?: Readonly<Record<string, string>>;
 };
 
 export type HcWaitOptions = {
@@ -121,6 +150,7 @@ export type HcWaitOutcome =
   | { kind: "interrupted"; reason: "message" | "status_cleared" };
 
 export type HcTerminal = z.infer<typeof terminalSchema>;
+export type HcListedTerminal = z.infer<typeof listedTerminalSchema>;
 export type HcMachine = z.infer<typeof machinesSchema>["machines"][number];
 
 const hcFailureSchema = z.object({ error: z.object({ kind: z.string() }) });
@@ -212,10 +242,25 @@ export class Hc {
   async run(argv: readonly string[], options: HcRunOptions = {}): Promise<string> {
     const keep = options.keep === true ? ["--keep"] : [];
     const name = options.name === undefined ? [] : [`--name=${options.name}`];
-    const args = ["run", "--json", "--bg", "--no-parent", ...placeArgs(options), ...keep, ...name, "--", ...argv];
+    const labels = formatLabelFlags(options.labels);
+    const args = ["run", "--json", "--bg", "--no-parent", ...placeArgs(options), ...keep, ...name, ...labels, "--", ...argv];
     const label = `hc run ${argv.join(" ")}${options.on === undefined ? "" : ` on ${options.on}`}`;
     const reply = await this.#query(args, runSchema, label);
     return reply.address;
+  }
+
+  /** Lists live terminals across the local core and connected machines, optionally filtered by labels. */
+  async list(options: HcListOptions = {}): Promise<readonly HcListedTerminal[]> {
+    const labels = formatLabelFlags(options.labels);
+    const reply = await this.#query(["ls", "--json", ...labels], listSchema, "hc ls");
+    return reply.terminals;
+  }
+
+  /** Sets `key=value` labels on an existing terminal (`execFile`, no shell). */
+  async label(address: string, labels: Readonly<Record<string, string>>): Promise<void> {
+    const pairs = formatLabelPairs(labels);
+    if (pairs.length === 0) return;
+    await this.#query(["label", "--json", "--", address, ...pairs], labelResultSchema, `hc label ${address}`);
   }
 
   /** Waits until the terminal stops working, or until the timeout passes with it still working. */
@@ -329,6 +374,30 @@ function execResult(reply: z.infer<typeof execSchema>, label: string, timeout: n
 
 function placeArgs(place: HcPlace): string[] {
   return [...(place.on === undefined ? [] : [`--on=${place.on}`]), ...(place.cwd === undefined ? [] : [`--cwd=${place.cwd}`])];
+}
+
+const UNSAFE_LABEL_KEY = /[=\r\n\0]/;
+const UNSAFE_LABEL_VALUE = /[\r\n\0]/;
+
+function formatLabelPairs(labels: Readonly<Record<string, string>> | undefined): string[] {
+  if (labels === undefined) return [];
+  const pairs: string[] = [];
+  for (const key of Object.keys(labels).sort((a, b) => a.localeCompare(b))) {
+    const value = labels[key];
+    if (value === undefined) continue;
+    if (key === "" || UNSAFE_LABEL_KEY.test(key)) {
+      throw new HcError(`invalid hc label key ${JSON.stringify(key)}`);
+    }
+    if (UNSAFE_LABEL_VALUE.test(value)) {
+      throw new HcError(`invalid hc label value for key ${JSON.stringify(key)}`);
+    }
+    pairs.push(`${key}=${value}`);
+  }
+  return pairs;
+}
+
+function formatLabelFlags(labels: Readonly<Record<string, string>> | undefined): string[] {
+  return formatLabelPairs(labels).map((pair) => `--label=${pair}`);
 }
 
 function fileLabel(verb: string, path: string, place: HcPlace): string {

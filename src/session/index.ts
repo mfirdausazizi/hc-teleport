@@ -3,9 +3,13 @@ import type { Hc, HcMachine as HcListedMachine, HcTerminal } from "../platform/h
 import { HcMachine, LocalMachine, type Machine } from "../platform/machine.ts";
 import type { AdapterRefusalReason, AgentAdapter, AgentSession, ResumeArgvResult } from "./agent-adapter.ts";
 import { ClaudeAdapter } from "./claude-adapter.ts";
+import { hasAnyCarriedLabels, selectCarriedLabels, type LabelPlan } from "./labels.ts";
 import { PiAdapter, resolvePiExecutable } from "./pi-adapter.ts";
 import { unwrapPiArgv } from "./pi-resume-argv.ts";
 import { rewritePathPrefix, rewritePiSessionPath } from "./pi-transcript.ts";
+
+export type { DroppedLabel, DroppedLabelReason, LabelPlan } from "./labels.ts";
+export { selectCarriedLabels } from "./labels.ts";
 
 export type PlannedDestination = {
   home: string;
@@ -35,6 +39,8 @@ export type SessionPlan = {
   sourceHome?: string;
   /** Predicted destination paths for Pi when destination home can be read during planning. */
   destination?: PlannedDestination;
+  /** Filtered source terminal labels to carry, defer (name), or drop. */
+  labels?: LabelPlan;
 };
 
 export type SessionRefusal = {
@@ -250,10 +256,17 @@ export async function planSession(
   const apart = diskRefusal(source, request.machine, relocate);
   if (apart !== undefined) return apart;
 
-  const piMeta =
-    adapter.agent === "pi"
-      ? await piDestinationPreview(sourceMachine, destMachine, terminal.cwd, configDir, transcript.file)
-      : undefined;
+  const isPi = adapter.agent === "pi";
+  const piMeta = isPi
+    ? await piDestinationPreview(sourceMachine, destMachine, terminal.cwd, configDir, transcript.file)
+    : undefined;
+  const computedLabels = selectCarriedLabels(terminal.labels, {
+    sourceMachine: source,
+    sourceTerminal: request.terminal,
+    sameMachine: source === request.machine,
+    alwaysIncludeProvenance: isPi,
+  });
+  const includeLabels = isPi || hasAnyCarriedLabels(computedLabels);
 
   return {
     ok: true,
@@ -267,9 +280,10 @@ export async function planSession(
       resume: { argv: resume.argv },
       relocate,
       adapter,
-      ...(adapter.agent === "pi" ? { agent: "pi" as const } : {}),
+      ...(isPi ? { agent: "pi" as const } : {}),
       ...(piMeta === undefined ? {} : { sourceHome: piMeta.sourceHome }),
       ...(piMeta?.destination === undefined ? {} : { destination: piMeta.destination }),
+      ...(includeLabels ? { labels: computedLabels } : {}),
     },
   };
 }

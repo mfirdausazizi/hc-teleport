@@ -114,7 +114,18 @@ beforeEach(async () => {
       exit_code: null,
       status: { app: "pi", state: "done" },
       foreground: { argv: ["pi", "", "", ""], cwd, pid: 84463 },
-      labels: { "pi.session": sessionFile },
+      labels: {
+        name: "hc-teleport-throwaway",
+        owner: "neo-grok",
+        ticket: "none",
+        "pi.session": sessionFile,
+        "pi.manifest": join(home, ".pi", "agent", "manifests", "m.json"),
+        "herdr.seen": "1794280000",
+        "herdr.space": "space-1",
+        "herdr.tab": "tab-2",
+        where: "fa-macbook / Pi",
+        api_token: "super-secret-value-must-never-appear",
+      },
     }),
   );
 
@@ -170,6 +181,13 @@ describe("Pi --dry-run CLI", () => {
     expect(textRun.stdout).toContain(encodePiSessionDir(join(remoteHome, "GithubProjects", "wabot-v4-master")));
     expect(textRun.stdout).toContain("credentials not copied");
     expect(textRun.stdout).toContain(
+      "labels      owner=neo-grok, teleport.from=local/t1wz, ticket=none, name=hc-teleport-throwaway (after source stops)",
+    );
+    expect(textRun.stdout).toContain(
+      "dropped     api_token (secret_suspected), herdr.seen (runtime), herdr.space (source_app_only), herdr.tab (source_app_only), pi.manifest (runtime), pi.session (runtime), where (runtime)",
+    );
+    expect(textRun.stdout).not.toContain("super-secret-value-must-never-appear");
+    expect(textRun.stdout).toContain(
       `resume      /opt/homebrew/bin/pi --model antigravity/gemini-4-neon --thinking xhigh --session ${SESSION_ID}`,
     );
     expect(textRun.stdout).not.toContain("--continue");
@@ -177,15 +195,34 @@ describe("Pi --dry-run CLI", () => {
 
     const jsonRun = await cli("t1wz", "fa-mac-mini", "--dry-run", "--json");
     expect(jsonRun.code).toBe(0);
+    expect(jsonRun.stdout).not.toContain("super-secret-value-must-never-appear");
     const parsed = JSON.parse(jsonRun.stdout) as {
       agent: string;
       credentialsCopied: boolean;
       resume: { argv: string[] };
       destination: { home: string; cwd: string; configDir: string; transcriptFile: string; executable?: string };
+      labels: {
+        carry: Record<string, string>;
+        deferred: Record<string, string>;
+        dropped: { key: string; reason: string }[];
+      };
       steps: string[];
     };
     expect(parsed.agent).toBe("pi");
     expect(parsed.credentialsCopied).toBe(false);
+    expect(parsed.labels).toEqual({
+      carry: { owner: "neo-grok", "teleport.from": "local/t1wz", ticket: "none" },
+      deferred: { name: "hc-teleport-throwaway" },
+      dropped: [
+        { key: "api_token", reason: "secret_suspected" },
+        { key: "herdr.seen", reason: "runtime" },
+        { key: "herdr.space", reason: "source_app_only" },
+        { key: "herdr.tab", reason: "source_app_only" },
+        { key: "pi.manifest", reason: "runtime" },
+        { key: "pi.session", reason: "runtime" },
+        { key: "where", reason: "runtime" },
+      ],
+    });
     expect(parsed.resume.argv).toEqual([
       "/opt/homebrew/bin/pi",
       "--model",

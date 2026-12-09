@@ -8,11 +8,11 @@ import { InputEnded, LOCAL, renderDoctor, runDoctor, runInit } from "./init.ts";
 import { detachedMoves, runDetached, sourceAddress, startDetached, type MoveRow, type RunStart } from "../detach/detach.ts";
 import { stateDir, statePath } from "../detach/state.ts";
 import { Hc, HcError } from "../platform/hc.ts";
-import { moveSession, type MoveOutcome } from "../move/index.ts";
+import { moveSession, type LabelCarryReport, type MoveOutcome } from "../move/index.ts";
 import { shellQuote } from "../move/move.ts";
 import { MachineError } from "../platform/machine.ts";
 import { ProcessError, processRunner } from "../platform/process.ts";
-import { planSession, type SessionPlan } from "../session/index.ts";
+import { planSession, type LabelPlan, type SessionPlan } from "../session/index.ts";
 
 const EXIT = { ok: 0, failed: 1, usage: 2, refused: 3, rolledBack: 4 } as const;
 
@@ -35,13 +35,18 @@ const MIN_WAIT_S = 1;
 const MAX_WAIT_S = 3600;
 
 function piSteps(plan: SessionPlan): readonly string[] {
+  const hasDeferredName = plan.labels?.deferred["name"] !== undefined;
+  const hasCarryLabels = Object.keys(plan.labels?.carry ?? {}).length > 0;
+  const labelNote = hasCarryLabels ? "; carry user labels" : "";
   if (plan.relocate) {
     return [
       "preflight (check git repo, resolve absolute pi path & version, ~/.pi/agent)",
       "verify source idle and no tool calls in flight",
       "stop source terminal",
-      "resume in new hc terminal (--keep)",
-      "wait until idle and confirm resumed session",
+      `resume in new hc terminal (--keep${labelNote})`,
+      hasDeferredName
+        ? "wait until idle, confirm resumed session, and apply deferred name label"
+        : "wait until idle and confirm resumed session",
     ];
   }
   const rewriteNote =
@@ -52,16 +57,31 @@ function piSteps(plan: SessionPlan): readonly string[] {
     "preflight (check git repo, resolve absolute pi path & version, ~/.pi/agent)",
     "carry git commits, staged, unstaged, untracked via refs/hc-teleport/<id>/*",
     `carry Pi session JSONL${rewriteNote}; credentials (auth.json, keys, tokens) are never copied`,
-    "resume in new hc terminal (--keep)",
+    `resume in new hc terminal (--keep${labelNote})`,
     "wait until idle and confirm resumed session",
     "verify source still idle and no tool calls in flight",
-    "stop source terminal and park source checkout",
+    hasDeferredName
+      ? "stop source terminal, apply deferred name label, and park source checkout"
+      : "stop source terminal and park source checkout",
   ];
 }
 
 function piPlannedResumeArgv(plan: SessionPlan): readonly string[] {
   const executable = plan.destination?.executable;
   return executable !== undefined ? [executable, ...plan.resume.argv.slice(1)] : plan.resume.argv;
+}
+
+function renderLabelLines(labels: LabelPlan | undefined): string[] {
+  if (labels === undefined) return [];
+  const carried = [
+    ...Object.entries(labels.carry).map(([key, value]) => `${key}=${value}`),
+    ...Object.entries(labels.deferred).map(([key, value]) => `${key}=${value} (after source stops)`),
+  ];
+  const lines = [`labels      ${carried.length === 0 ? "none" : carried.join(", ")}`];
+  if (labels.dropped.length > 0) {
+    lines.push(`dropped     ${labels.dropped.map((entry) => `${entry.key} (${entry.reason})`).join(", ")}`);
+  }
+  return lines;
 }
 
 function renderPlan(plan: SessionPlan): string {
@@ -86,6 +106,7 @@ function renderPlan(plan: SessionPlan): string {
       `config dir  ${plan.session.configDir}`,
       `transcript  ${plan.transcript.file}`,
       `credentials not copied (authenticate target separately; see README)`,
+      ...renderLabelLines(plan.labels),
       `resume      ${resumeArgv.map(shellQuote).join(" ")}`,
       `relocate    ${String(plan.relocate)}`,
       `steps`,
@@ -102,6 +123,7 @@ function renderPlan(plan: SessionPlan): string {
     `config dir  ${plan.session.configDir}`,
     `transcript  ${plan.transcript.file}`,
     `subagents   ${plan.transcript.dir ?? "none"}`,
+    ...renderLabelLines(plan.labels),
     `resume      ${plan.resume.argv.map(shellQuote).join(" ")}`,
     `relocate    ${String(plan.relocate)}`,
   ].join("\n");
@@ -118,6 +140,7 @@ function jsonPlan(plan: SessionPlan): unknown {
     transcript: { file: plan.transcript.file, dir: plan.transcript.dir ?? null },
     resume: plan.resume,
     relocate: plan.relocate,
+    ...(plan.labels === undefined ? {} : { labels: plan.labels }),
   };
   if (plan.agent !== "pi") return base;
   return {
@@ -163,12 +186,23 @@ function parseWait(text: string | undefined): number | undefined {
   return seconds >= MIN_WAIT_S && seconds <= MAX_WAIT_S ? seconds : undefined;
 }
 
+function reportLabelSummary(labels: LabelCarryReport | undefined): void {
+  if (labels === undefined) return;
+  const appliedKeys = Object.keys(labels.applied);
+  if (appliedKeys.length > 0) {
+    process.stderr.write(`hc-teleport: carried labels: ${appliedKeys.join(", ")}\n`);
+  }
+  for (const warning of labels.warnings) {
+    process.stderr.write(`hc-teleport: warning: ${warning}\n`);
+  }
+}
+
 function reportMoved(outcome: Extract<MoveOutcome, { status: "moved" }>, json: boolean): number {
   if (outcome.relocated === true) return reportRelocated(outcome, json);
-  const { plan, destination, parked } = outcome;
+  const { plan, destination, parked, labels } = outcome;
   process.stdout.write(
     json
-      ? `${JSON.stringify({ moved: { terminal: plan.terminal, machine: plan.machine, session: plan.session.id, destination, parked } })}\n`
+      ? `${JSON.stringify({ moved: { terminal: plan.terminal, machine: plan.machine, session: plan.session.id, destination, parked, ...(labels === undefined ? {} : { labels }) } })}\n`
       : `moved ${plan.terminal} to ${destination} (session ${plan.session.id}); source terminal stopped\n`,
   );
   process.stderr.write(
@@ -176,6 +210,7 @@ function reportMoved(outcome: Extract<MoveOutcome, { status: "moved" }>, json: b
       ? `hc-teleport: source checkout parked under refs/hc-teleport/${plan.session.id}/\n`
       : `hc-teleport: source checkout not parked: ${parked.reason}\n`,
   );
+  reportLabelSummary(labels);
   return EXIT.ok;
 }
 
@@ -221,10 +256,10 @@ function report(outcome: MoveOutcome, json: boolean): number {
 }
 
 function reportRelocated(outcome: Extract<MoveOutcome, { relocated: true }>, json: boolean): number {
-  const { plan, destination, forget, forgetDetail } = outcome;
+  const { plan, destination, forget, forgetDetail, labels } = outcome;
   process.stdout.write(
     json
-      ? `${JSON.stringify({ moved: { terminal: plan.terminal, machine: plan.machine, session: plan.session.id, destination, relocated: true, forget } })}\n`
+      ? `${JSON.stringify({ moved: { terminal: plan.terminal, machine: plan.machine, session: plan.session.id, destination, relocated: true, forget, ...(labels === undefined ? {} : { labels }) } })}\n`
       : `moved ${plan.terminal} to ${destination} (session ${plan.session.id}); source terminal stopped\n`,
   );
   if (forget === "failed") {
@@ -232,6 +267,7 @@ function reportRelocated(outcome: Extract<MoveOutcome, { relocated: true }>, jso
       `hc-teleport: the herdr-wake record was not forgotten (${forgetDetail ?? "unknown"}): the session may be resumed twice after a reboot; run herdr-wake forget ${plan.terminal}\n`,
     );
   }
+  reportLabelSummary(labels);
   return EXIT.ok;
 }
 

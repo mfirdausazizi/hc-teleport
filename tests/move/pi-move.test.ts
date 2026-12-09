@@ -516,4 +516,233 @@ describe("Pi moveSession orchestration with differing home paths and mid-move in
     vi.doUnmock("../../src/git-carry/index.ts");
     vi.doUnmock("../../src/transcript-carry/index.ts");
   });
+
+  it("carries immediate labels on hc run, applies deferred name after source stops, handles live name collisions, and never rolls back on label failures", async () => {
+    vi.resetModules();
+    vi.doMock("../../src/session/index.ts", () => ({ planSession: mocks.planSession }));
+    vi.doMock("../../src/preflight/index.ts", () => ({ preflight: mocks.preflight }));
+    vi.doMock("../../src/git-carry/index.ts", () => ({
+      carryGit: mocks.carryGit,
+      undoGitCarry: mocks.undoGitCarry,
+      parkSource: mocks.parkSource,
+    }));
+    vi.doMock("../../src/transcript-carry/index.ts", async () => {
+      const actual = await vi.importActual<typeof transcriptCarryModule>("../../src/transcript-carry/index.ts");
+      return { ...actual, carryTranscript: mocks.carryTranscript, undoTranscriptCarry: mocks.undoTranscriptCarry };
+    });
+
+    const { moveSession } = await import("../../src/move/index.ts");
+    const { HcError: FreshHcError } = await import("../../src/platform/hc.ts");
+
+    const sourceCwd = "/Users/alice/GithubProjects/app";
+    const destCwd = "/Users/bob/GithubProjects/app";
+    const destPi = "/opt/homebrew/bin/pi";
+    const sourceFile = `/Users/alice/.pi/agent/sessions/${encodePiSessionDir(sourceCwd)}/2026-12-09_${ID}.jsonl`;
+    const destFile = `/Users/bob/.pi/agent/sessions/${encodePiSessionDir(destCwd)}/2026-12-09_${ID}.jsonl`;
+
+    const confirmResumed = vi.fn().mockResolvedValue({ ok: true });
+    const checkSourceIdle = vi.fn().mockResolvedValue({ ok: true });
+    const adapter = { agent: "pi", confirmResumed, checkSourceIdle } as unknown as AgentAdapter;
+
+    const labeledPlan: SessionPlan = {
+      terminal: "t1wz",
+      source: "local",
+      machine: "fa-mac-mini",
+      cwd: sourceCwd,
+      session: { id: ID, configDir: "/Users/alice/.pi/agent", version: "1.8.0" },
+      transcript: { file: sourceFile },
+      resume: { argv: ["pi", "--session", ID] },
+      relocate: false,
+      adapter,
+      agent: "pi",
+      sourceHome: "/Users/alice",
+      labels: {
+        carry: { owner: "neo-grok", "teleport.from": "local/t1wz", ticket: "none" },
+        deferred: { name: "hc-teleport-throwaway" },
+        dropped: [
+          { key: "herdr.tab", reason: "source_app_only" },
+          { key: "pi.session", reason: "runtime" },
+        ],
+      },
+    };
+
+    const carriedGit = {
+      status: "carried" as const,
+      machine: "fa-mac-mini",
+      source: "local",
+      id: ID,
+      cwd: destCwd,
+      sourceCwd,
+      refs: [`refs/hc-teleport/${ID}/head`],
+      branch: "main",
+      carried: { head: "a", staged: "b", worktree: "c" },
+    };
+    const carriedTranscript = {
+      sourceMachine: "local",
+      machine: "fa-mac-mini",
+      destConfigDir: "/Users/bob/.pi/agent",
+      written: [destFile],
+      replaced: [],
+      destHomeCount: 0,
+    };
+
+    mocks.planSession.mockResolvedValue({ ok: true, plan: labeledPlan });
+    mocks.preflight.mockResolvedValue({
+      ok: true,
+      destination: {
+        home: "/Users/bob",
+        configDir: "/Users/bob/.pi/agent",
+        version: "1.8.0",
+        executable: destPi,
+        cwd: destCwd,
+        repoRoot: destCwd,
+      },
+    });
+    mocks.carryGit.mockResolvedValue(carriedGit);
+    mocks.carryTranscript.mockResolvedValue(carriedTranscript);
+    mocks.undoGitCarry.mockResolvedValue(undefined);
+    mocks.undoTranscriptCarry.mockResolvedValue(undefined);
+    mocks.parkSource.mockResolvedValue({ parked: true });
+
+    const events: string[] = [];
+    const hc = {
+      terminal: vi.fn((address: string) =>
+        Promise.resolve(
+          address === "t1wz"
+            ? { address, state: "live", status: { state: "idle", app: "pi" } }
+            : {
+                address,
+                argv: [destPi, "--session", ID],
+                cwd: destCwd,
+                state: "live",
+                status: { state: "idle", app: "pi" },
+                foreground: { argv: ["/opt/homebrew/opt/node/bin/node", destPi], cwd: destCwd, pid: 70 },
+              },
+        ),
+      ),
+      run: vi.fn((_argv: readonly string[], options?: { labels?: Readonly<Record<string, string>> }) => {
+        events.push(`run:${Object.keys(options?.labels ?? {}).join(",")}`);
+        return Promise.resolve("fa-mac-mini/t9");
+      }),
+      wait: vi.fn().mockResolvedValue({ kind: "stopped", status: "idle" }),
+      kill: vi.fn((address: string) => {
+        events.push(`kill:${address}`);
+        return Promise.resolve({ address, state: "finished" });
+      }),
+      list: vi.fn().mockResolvedValue([]),
+      label: vi.fn((address: string, labels: Readonly<Record<string, string>>) => {
+        events.push(`label:${address}:${Object.keys(labels).join(",")}`);
+        return Promise.resolve();
+      }),
+      exec: vi.fn(),
+    };
+
+    // 1. Happy path: immediate labels go to hc.run, deferred `name` is set strictly AFTER hc.kill(source).
+    const moved = await moveSession(
+      { terminal: "t1wz", machine: "fa-mac-mini", timeoutSeconds: 120 },
+      { hc: hc as unknown as Hc, run: vi.fn(), home: "/Users/alice" },
+    );
+    expect(moved).toEqual({
+      status: "moved",
+      plan: labeledPlan,
+      destination: "fa-mac-mini/t9",
+      parked: { parked: true },
+      labels: {
+        applied: {
+          name: "hc-teleport-throwaway",
+          owner: "neo-grok",
+          "teleport.from": "local/t1wz",
+          ticket: "none",
+        },
+        warnings: [],
+      },
+    });
+    expect(hc.run).toHaveBeenCalledWith([destPi, "--session", ID], {
+      on: "fa-mac-mini",
+      cwd: destCwd,
+      keep: true,
+      labels: { owner: "neo-grok", "teleport.from": "local/t1wz", ticket: "none" },
+    });
+    expect(hc.label).toHaveBeenCalledWith("fa-mac-mini/t9", { name: "hc-teleport-throwaway" });
+    expect(events).toEqual([
+      "run:owner,teleport.from,ticket",
+      "kill:t1wz",
+      "label:fa-mac-mini/t9:name",
+    ]);
+
+    // 2. Collision handling: another live terminal on destination already uses `name` -> skip with warning, still moved.
+    hc.label.mockClear();
+    hc.list.mockResolvedValueOnce([{ address: "fa-mac-mini/t4", state: "live" }]);
+    const collided = await moveSession(
+      { terminal: "t1wz", machine: "fa-mac-mini", timeoutSeconds: 120 },
+      { hc: hc as unknown as Hc, run: vi.fn(), home: "/Users/alice" },
+    );
+    expect(collided.status).toBe("moved");
+    if (collided.status === "moved") {
+      expect(collided.labels?.applied).toEqual({
+        owner: "neo-grok",
+        "teleport.from": "local/t1wz",
+        ticket: "none",
+      });
+      expect(collided.labels?.warnings[0]).toContain("fa-mac-mini/t4");
+    }
+    expect(hc.label).not.toHaveBeenCalled();
+
+    // 3. hc.label failure after source stops NEVER rolls back the move; warning is reported.
+    hc.list.mockResolvedValue([]);
+    hc.label.mockRejectedValueOnce(new FreshHcError('hc label failed: {"error":{"kind":"invalid_params"}}'));
+    mocks.undoGitCarry.mockClear();
+    mocks.undoTranscriptCarry.mockClear();
+    const labelFailed = await moveSession(
+      { terminal: "t1wz", machine: "fa-mac-mini", timeoutSeconds: 120 },
+      { hc: hc as unknown as Hc, run: vi.fn(), home: "/Users/alice" },
+    );
+    expect(labelFailed.status).toBe("moved");
+    if (labelFailed.status === "moved") {
+      expect(labelFailed.labels?.warnings[0]).toContain("failed to set label name");
+    }
+    expect(mocks.undoGitCarry).not.toHaveBeenCalled();
+    expect(mocks.undoTranscriptCarry).not.toHaveBeenCalled();
+
+    // 4. hc.run rejecting labels (invalid_params) retries without labels, applies valid ones individually, and NEVER rolls back.
+    hc.run.mockClear();
+    hc.label.mockClear();
+    hc.run
+      .mockRejectedValueOnce(new FreshHcError('hc run rejected: {"error":{"kind":"invalid_params"}}'))
+      .mockResolvedValueOnce("fa-mac-mini/t9");
+    // Batch hc.label fails, then per-label succeeds for owner/name/teleport.from and fails only for ticket.
+    hc.label
+      .mockRejectedValueOnce(new FreshHcError("batch label error"))
+      .mockImplementation((_addr: string, pair: Readonly<Record<string, string>>) =>
+        "ticket" in pair ? Promise.reject(new FreshHcError("bad ticket")) : Promise.resolve(),
+      );
+
+    const retried = await moveSession(
+      { terminal: "t1wz", machine: "fa-mac-mini", timeoutSeconds: 120 },
+      { hc: hc as unknown as Hc, run: vi.fn(), home: "/Users/alice" },
+    );
+    expect(retried.status).toBe("moved");
+    expect(hc.run).toHaveBeenCalledTimes(2);
+    expect(hc.run).toHaveBeenNthCalledWith(2, [destPi, "--session", ID], {
+      on: "fa-mac-mini",
+      cwd: destCwd,
+      keep: true,
+    });
+    if (retried.status === "moved") {
+      expect(retried.labels?.applied).toEqual({
+        name: "hc-teleport-throwaway",
+        owner: "neo-grok",
+        "teleport.from": "local/t1wz",
+      });
+      expect(retried.labels?.warnings.length).toBeGreaterThanOrEqual(2);
+      expect(retried.labels?.warnings.some((w) => w.includes("retried launch without labels"))).toBe(true);
+      expect(retried.labels?.warnings.some((w) => w.includes("failed to set label ticket"))).toBe(true);
+    }
+    expect(mocks.undoGitCarry).not.toHaveBeenCalled();
+
+    vi.doUnmock("../../src/session/index.ts");
+    vi.doUnmock("../../src/preflight/index.ts");
+    vi.doUnmock("../../src/git-carry/index.ts");
+    vi.doUnmock("../../src/transcript-carry/index.ts");
+  });
 });
