@@ -1,5 +1,6 @@
 import { posix } from "node:path";
 import { carryGit, parkSource, preflightGitCarry, undoGitCarry, type GitCarryRefusal } from "../git-carry/index.ts";
+import { describeDirty, dirtyForJson, type DirtyEntry } from "../git-carry/dirty-detail.ts";
 import { HcError, type Hc, type HcTerminal, type HcWaitOutcome } from "../platform/hc.ts";
 import { HcMachine, MachineError } from "../platform/machine.ts";
 import type { Runner } from "../platform/process.ts";
@@ -34,7 +35,14 @@ export type MoveDeps = {
   home: string;
 };
 
-type Reason = { reason: string; detail: string };
+type Reason = {
+  reason: string;
+  detail: string;
+  /** For `dest_dirty`: the entries (status code and path) that make the destination dirty, capped. */
+  dirty?: readonly DirtyEntry[];
+  /** For `dest_dirty`: how many further dirty entries were left out of `dirty`. */
+  dirtyMore?: number;
+};
 export type Forget = "done" | "failed" | "not_recorded";
 
 export type LabelCarryReport = {
@@ -126,6 +134,15 @@ const GIT_REFUSALS: Readonly<Record<string, string>> = {
   dest_dirty: "the destination checkout has uncommitted changes",
   dest_diverged: "the destination's branch holds commits the source does not",
 };
+
+
+/** Builds a git-carry refusal, adding the dirty entries to the message and to `--json` when the refusal is `dest_dirty`. */
+function gitRefusal(git: { reason: GitCarryRefusal; dirty?: readonly DirtyEntry[] }): Reason {
+  const base = GIT_REFUSALS[git.reason] ?? git.reason;
+  if (git.reason !== "dest_dirty" || git.dirty === undefined || git.dirty.length === 0) return { reason: git.reason, detail: base };
+  const json = dirtyForJson(git.dirty);
+  return { reason: git.reason, detail: describeDirty(base, git.dirty), dirty: json.entries, dirtyMore: json.more };
+}
 
 /** A destination that did not come up, with why. */
 class DidNotComeUp extends Error {
@@ -225,7 +242,7 @@ async function prepareMove(
     if (!gitCheck.ok) {
       return {
         ok: false,
-        refusal: { reason: gitCheck.reason, detail: GIT_REFUSALS[gitCheck.reason] ?? gitCheck.reason },
+        refusal: gitRefusal(gitCheck),
       };
     }
   }
@@ -372,7 +389,7 @@ export async function moveSession(request: MoveRequest, deps: MoveDeps): Promise
     { hc: deps.hc, run: deps.run },
   );
   if (git.status === "refused") {
-    return { status: "refused", refusal: { reason: git.reason, detail: GIT_REFUSALS[git.reason] ?? git.reason } };
+    return { status: "refused", refusal: gitRefusal(git) };
   }
 
   const written: Written = { git };

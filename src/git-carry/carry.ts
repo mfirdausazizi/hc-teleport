@@ -3,6 +3,7 @@ import { HcError, type Hc } from "../platform/hc.ts";
 import type { ExecResult } from "../platform/machine.ts";
 import { ProcessError, type Runner } from "../platform/process.ts";
 import { machineNamed, siteOf, snapshotGit, type GitMachine, type GitSite, type GitSnapshot, type SourceRefusal } from "./snapshot.ts";
+import { parseDirtyEntries, type DirtyEntry } from "./dirty-detail.ts";
 
 export type GitCarryDeps = { hc: Pick<Hc, "exec" | "machines">; run: Runner };
 
@@ -57,7 +58,10 @@ export type GitCarryOutcome =
       /** What git or hc said. */
       detail: string;
     } & CarriedState)
-  | { status: "refused"; reason: GitCarryRefusal };
+  | ({ status: "refused"; reason: GitCarryRefusal } & DirtyDetail);
+
+/** The destination's dirty entries, present only when the refusal is `dest_dirty`. */
+export type DirtyDetail = { dirty?: readonly DirtyEntry[] };
 
 const LOCAL = "local";
 const PUSH_TIMEOUT_MS = 600_000;
@@ -88,7 +92,7 @@ function isSafeSshTarget(target: string | undefined): target is string {
   return target !== undefined && target !== "" && !target.startsWith("-") && !/[\s\0]/.test(target);
 }
 
-export type GitCarryPreflightResult = { ok: true } | { ok: false; reason: GitCarryRefusal };
+export type GitCarryPreflightResult = { ok: true } | ({ ok: false; reason: GitCarryRefusal } & DirtyDetail);
 
 /**
  * Strictly read-only preflight matching every pre-mutation refusal of `carryGit`:
@@ -120,7 +124,7 @@ export async function preflightGitCarry(request: GitCarryRequest, deps: GitCarry
   const targetCwd = destCwd ?? cwd;
   const dest = new Destination(machineNamed(machine, deps.hc), targetRoot);
   const refusal = await destinationRefusal(dest, site, targetCwd, { root, branch, head });
-  return refusal === undefined ? { ok: true } : { ok: false, reason: refusal };
+  return refusal === undefined ? { ok: true } : { ok: false, ...refusal };
 }
 
 export async function carryGit(request: GitCarryRequest, deps: GitCarryDeps): Promise<GitCarryOutcome> {
@@ -140,7 +144,7 @@ export async function carryGit(request: GitCarryRequest, deps: GitCarryDeps): Pr
   const dest = new Destination(machineNamed(machine, deps.hc), targetRoot);
   const site = siteOf(from);
   const refusal = await destinationRefusal(dest, site, targetCwd, snapshot);
-  if (refusal !== undefined) return { status: "refused", reason: refusal };
+  if (refusal !== undefined) return { status: "refused", ...refusal };
 
   const previous = await dest.previousState();
   const branchPreviousHead = await dest.branchHead(snapshot.branch);
@@ -304,16 +308,19 @@ export async function undoGitCarry(
   }
 }
 
+type DestinationRefusal = { reason: GitCarryRefusal } & DirtyDetail;
+
 /** Why the destination cannot take the carry, checked in the order a person would fix them; undefined when it can. */
 async function destinationRefusal(
   dest: Destination,
   source: GitSite,
   cwd: string,
   snapshot: Pick<GitSnapshot, "root" | "branch" | "head">,
-): Promise<GitCarryRefusal | undefined> {
-  if (!(await dest.hasTopLevel(cwd))) return "dest_repo_missing";
-  if (await dest.isDirty()) return "dest_dirty";
-  if (await hasDiverged(dest, source, snapshot.root, snapshot)) return "dest_diverged";
+): Promise<DestinationRefusal | undefined> {
+  if (!(await dest.hasTopLevel(cwd))) return { reason: "dest_repo_missing" };
+  const dirty = await dest.dirtyEntries();
+  if (dirty.length > 0) return { reason: "dest_dirty", dirty };
+  if (await hasDiverged(dest, source, snapshot.root, snapshot)) return { reason: "dest_diverged" };
   return undefined;
 }
 
@@ -355,8 +362,17 @@ class Destination {
   }
 
   async isDirty(): Promise<boolean> {
+    return (await this.dirtyEntries()).length > 0;
+  }
+
+  /** The entries that make the checkout dirty (same status command as before, so the dirty decision is unchanged). */
+  async dirtyEntries(): Promise<DirtyEntry[]> {
     const status = await this.#git(["--no-optional-locks", "status", "--porcelain=v2", "-z", "--untracked-files=all"]);
-    return this.#ok(status, "status").stdout !== "";
+    const stdout = this.#ok(status, "status").stdout;
+    if (stdout === "") return [];
+    const entries = parseDirtyEntries(stdout);
+    // Never report "clean" when git printed something we could not parse.
+    return entries.length > 0 ? entries : [{ code: "?", path: "(unparsed git status output)" }];
   }
 
   /** What the checkout is on now, for a rollback; each field is absent when detached or without a commit. */

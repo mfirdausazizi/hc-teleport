@@ -644,3 +644,58 @@ describe("Pi dry-run vs real move pre-mutation refusal parity", () => {
     expect(harness.mutations).toEqual([]);
   });
 });
+
+describe("dest_dirty refusal names the dirty entries, in dry-run and in the real move", () => {
+  const request = () => ({ terminal: harness.terminalArg, machine: harness.machineArg });
+
+  it("lists the status code and path of each entry, capped at 10 with +N more", async () => {
+    await writeFile(join(harness.destCwd, ".hc-dirty-probe"), "probe\n");
+    for (let i = 1; i <= 12; i++) {
+      await writeFile(join(harness.destCwd, `u${String(i).padStart(2, "0")}.txt`), "x\n");
+    }
+    const deps = harness.makeDeps();
+
+    const dry = await dryRunSession(request(), deps);
+    const move = await moveSession({ ...request(), timeoutSeconds: 120 }, deps);
+
+    expect(dry.ok).toBe(false);
+    expect(move.status).toBe("refused");
+    if (dry.ok || move.status !== "refused") return;
+    expect(dry.refusal).toEqual(move.refusal);
+    expect(dry.refusal.reason).toBe("dest_dirty");
+    expect(dry.refusal.detail).toBe(
+      "the destination checkout has uncommitted changes: ? .hc-dirty-probe, ? u01.txt, ? u02.txt, ? u03.txt, ? u04.txt, ? u05.txt, ? u06.txt, ? u07.txt, ? u08.txt, ? u09.txt, +3 more; commit, stash, or ignore these",
+    );
+    expect(dry.refusal).toMatchObject({
+      dirty: [
+        { code: "?", path: ".hc-dirty-probe" },
+        ...Array.from({ length: 9 }, (_, i) => ({ code: "?", path: `u${String(i + 1).padStart(2, "0")}.txt` })),
+      ],
+      dirtyMore: 3,
+    });
+    expect(JSON.stringify(dry.refusal)).not.toContain("probe\\n");
+    expect(harness.mutations).toEqual([]);
+  });
+
+  it("reports a modified tracked file with its porcelain code", async () => {
+    await writeFile(join(harness.destCwd, "README.md"), "changed\n");
+    const deps = harness.makeDeps();
+
+    const dry = await dryRunSession(request(), deps);
+
+    expect(dry.ok).toBe(false);
+    if (dry.ok) return;
+    expect(dry.refusal.detail).toBe(
+      "the destination checkout has uncommitted changes: .M README.md; commit, stash, or ignore these",
+    );
+  });
+
+  it("a clean destination is not refused and carries no dirty detail", async () => {
+    const deps = harness.makeDeps();
+
+    const dry = await dryRunSession(request(), deps);
+
+    expect(dry.ok).toBe(true);
+    expect(JSON.stringify(dry)).not.toContain("dirty");
+  });
+});

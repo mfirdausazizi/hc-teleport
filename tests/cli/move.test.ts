@@ -377,3 +377,30 @@ describe("session-only moves from the command line", () => {
     expect(textRun.stderr).toContain("warning: nested git repo wabot-v4");
   });
 });
+
+describe("dest_dirty refusal carries the dirty entries", () => {
+  const refusal = {
+    reason: "dest_dirty",
+    detail: "the destination checkout has uncommitted changes: ? .hc-dirty-probe; commit, stash, or ignore these",
+    dirty: [{ code: "?", path: ".hc-dirty-probe" }],
+    dirtyMore: 0,
+  };
+
+  it("prints the listed paths on stderr", async () => {
+    outcomes({ status: "refused", refusal });
+
+    const run = await cli("t6c", "dev-home");
+
+    expect(run.code).toBe(3);
+    expect(run.stderr).toContain("hc-teleport: refused (dest_dirty): the destination checkout has uncommitted changes: ? .hc-dirty-probe; commit, stash, or ignore these");
+  });
+
+  it("includes the dirty entries in --json", async () => {
+    outcomes({ status: "refused", refusal });
+
+    const run = await cli("t6c", "dev-home", "--json");
+
+    expect(run.code).toBe(3);
+    expect(JSON.parse(run.stdout)).toEqual({ refused: refusal });
+  });
+});
