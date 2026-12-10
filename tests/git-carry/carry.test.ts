@@ -154,9 +154,13 @@ describe("carryGit from a remote source", () => {
     writeFileSync(join(dev, "blob.bin"), Buffer.from([0, 255, 1, 254, 0, 13, 10]));
   }
 
-  const expectNothingWrittenAnywhere = async (outcome: Promise<GitCarryOutcome>, reason: string): Promise<void> => {
+  const expectNothingWrittenAnywhere = async (
+    outcome: Promise<GitCarryOutcome>,
+    reason: string,
+    extra: Record<string, unknown> = {},
+  ): Promise<void> => {
     const [macBefore, devBefore] = [readings(repo), readings(dev)];
-    expect(await outcome).toEqual({ status: "refused", reason });
+    expect(await outcome).toEqual({ status: "refused", reason, ...extra });
     expect(readings(repo)).toEqual(macBefore);
     expect(readings(dev)).toEqual(devBefore);
     expect(atFetch).toEqual([]);
@@ -224,7 +228,7 @@ describe("carryGit from a remote source", () => {
     it("when the Mac's checkout has uncommitted work", async () => {
       changeDev();
       writeFileSync(join(repo, "mine.txt"), "mine\n");
-      await expectNothingWrittenAnywhere(carry(), "dest_dirty");
+      await expectNothingWrittenAnywhere(carry(), "dest_dirty", { dirty: [{ code: "?", path: "mine.txt" }] });
     });
 
     it("when the Mac has a commit on the branch that the source lacks", async () => {
