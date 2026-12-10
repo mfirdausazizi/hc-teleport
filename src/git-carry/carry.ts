@@ -88,6 +88,41 @@ function isSafeSshTarget(target: string | undefined): target is string {
   return target !== undefined && target !== "" && !target.startsWith("-") && !/[\s\0]/.test(target);
 }
 
+export type GitCarryPreflightResult = { ok: true } | { ok: false; reason: GitCarryRefusal };
+
+/**
+ * Strictly read-only preflight matching every pre-mutation refusal of `carryGit`:
+ * SSH target safety, source branch/HEAD, destination repo root, destination cleanliness,
+ * and destination branch divergence. Writes nothing, creates no temp dirs or git objects,
+ * and transfers no bytes.
+ */
+export async function preflightGitCarry(request: GitCarryRequest, deps: GitCarryDeps): Promise<GitCarryPreflightResult> {
+  const { cwd, destCwd, destRoot, machine, source, remote } = checkedEnds(request);
+  const found = (await deps.hc.machines()).find((candidate) => candidate.name === remote);
+  if (found === undefined) throw new Error(`hc knows no machine named ${remote}`);
+  if (!isSafeSshTarget(found.sshTarget)) return { ok: false, reason: "machine_without_ssh" };
+
+  const from = source === LOCAL ? deps.run : machineNamed(source, deps.hc);
+  const site = siteOf(from);
+  const branch = (await site.git(cwd, ["branch", "--show-current"])).trim();
+  if (branch === "") return { ok: false, reason: "source_detached" };
+  const root = (await site.git(cwd, ["rev-parse", "--show-toplevel"])).trim();
+  let head: string;
+  try {
+    head = (await site.git(cwd, ["rev-parse", "--verify", "-q", "HEAD"])).trim();
+  } catch (error) {
+    if (error instanceof ProcessError) return { ok: false, reason: "source_no_commit" };
+    throw error;
+  }
+  if (head === "") return { ok: false, reason: "source_no_commit" };
+
+  const targetRoot = destRoot ?? root;
+  const targetCwd = destCwd ?? cwd;
+  const dest = new Destination(machineNamed(machine, deps.hc), targetRoot);
+  const refusal = await destinationRefusal(dest, site, targetCwd, { root, branch, head });
+  return refusal === undefined ? { ok: true } : { ok: false, reason: refusal };
+}
+
 export async function carryGit(request: GitCarryRequest, deps: GitCarryDeps): Promise<GitCarryOutcome> {
   const { id, cwd, destCwd, destRoot, machine, source, remote } = checkedEnds(request);
   const found = (await deps.hc.machines()).find((candidate) => candidate.name === remote);
@@ -274,7 +309,7 @@ async function destinationRefusal(
   dest: Destination,
   source: GitSite,
   cwd: string,
-  snapshot: GitSnapshot,
+  snapshot: Pick<GitSnapshot, "root" | "branch" | "head">,
 ): Promise<GitCarryRefusal | undefined> {
   if (!(await dest.hasTopLevel(cwd))) return "dest_repo_missing";
   if (await dest.isDirty()) return "dest_dirty";
@@ -283,7 +318,12 @@ async function destinationRefusal(
 }
 
 /** The destination has a commit on the source's branch that the source does not hold. */
-async function hasDiverged(dest: Destination, source: GitSite, cwd: string, snapshot: GitSnapshot): Promise<boolean> {
+async function hasDiverged(
+  dest: Destination,
+  source: GitSite,
+  cwd: string,
+  snapshot: Pick<GitSnapshot, "branch" | "head">,
+): Promise<boolean> {
   const theirs = await dest.branchHead(snapshot.branch);
   if (theirs === undefined) return false;
   try {

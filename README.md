@@ -7,8 +7,8 @@ Moves a coding-agent session that runs in a herdr-core (`hc`) terminal from the 
 ## Usage
 
 ```
-hc-teleport <terminal> <machine> [--dry-run] [--timeout <seconds>] [--json]
-hc-teleport <machine> --detach [--wait <seconds>] [--timeout <seconds>] [--json]
+hc-teleport <terminal> <machine> [--dry-run] [--session-only] [--timeout <seconds>] [--json]
+hc-teleport <machine> --detach [--session-only] [--wait <seconds>] [--timeout <seconds>] [--json]
 hc-teleport status [--json]
 hc-teleport init
 hc-teleport doctor [--json]
@@ -106,9 +106,38 @@ A refusal prints `{"refused":{"reason":"...","detail":"..."}}` on stdout under `
 
 - **Session layout & path rewrite:** Pi stores each session as a single append-only JSONL file at `~/.pi/agent/sessions/--<cwd-encoded>--/<timestamp>_<id>.jsonl`, with an absolute `cwd` in line 1's JSON header. When the source and destination have different home directories (e.g. `/Users/alice` vs `/Users/bob`), `hc-teleport` rewrites the header `cwd` (and `parentSession` if under the source home), the encoded `--<cwd-encoded>--` directory name, and the destination checkout path while leaving conversation history lines untouched.
 - **Session discovery:** The Pi adapter recognizes terminals whose foreground is `pi` (or `node` reporting OSC 7501 `app: "pi"`) and unwraps login-shell wrappers used by Herdr App. It identifies the exact session file from OSC 7577 resume metadata (when reported by `hc`), the `pi.session` terminal label, an explicit `--session <id>` / `--session-id <id>` in argv, or an unambiguous single `.jsonl` file in the encoded session folder; if multiple sessions exist with no explicit identifier it refuses with `session_ambiguous` rather than guessing.
-- **Resume command:** Always resumes with `pi <allowed flags> --session <id>` — never `--continue` (`-c`). Positional prompts, prior session selectors, secrets (`--api-key`), `--no-session`, machine-specific path flags (`--agent-dir`, `--session-dir`, `--extension`, `--skill`, `--prompt-template`, `--theme`), and unknown flags are dropped or refused. `hc run --keep` pairs with Pi's OSC 7577 program-resume reporting (Pi 1.7.0+, `herdr-core` 0.1.23+) so the resumed terminal survives a core restart.
+- **Resume command:** Resolves the real `pi` binary on the destination (`command -v pi` via the destination's `PATH`) to an absolute path so `hc run` never matches an `hc` template named `pi`, and resumes with `<abs-pi> <allowed flags> --session <id>` — never `--continue` (`-c`). Positional prompts, prior session selectors, secrets (`--api-key`), `--no-session`, machine-specific path flags (`--agent-dir`, `--session-dir`, `--extension`, `--skill`, `--prompt-template`, `--theme`), and unknown flags are dropped or refused. `hc run --keep` pairs with Pi's OSC 7577 program-resume reporting (Pi 1.7.0+, `herdr-core` 0.1.23+) so the resumed terminal survives a core restart.
 - **Idle & in-flight tool call safety:** Before planning (unless `--detach`) and again right before stopping the source terminal, the Pi adapter checks both `hc` status (`idle`/`done` via OSC 7501) and the JSONL active branch. Any unresolved `toolCall` lacking a matching `toolResult` — or a torn/invalid trailing JSON line — refuses with `tool_call_in_flight` / `session_registry_unreadable`, because resuming mid-tool-call replays orphaned calls as `"No result provided"`.
-- **Dry-run:** `hc-teleport <terminal> <machine> --dry-run [--json]` prints the full Pi plan (resolved session id, source and rewritten destination `cwd` and transcript paths, `credentials: not copied`, exact resume command, and ordered move steps) without writing, starting, or stopping anything.
+- **Dry-run (full read-only parity):** `hc-teleport <terminal> <machine> --dry-run [--session-only] [--json]` runs the same read-only source and destination preflight checks as the real move (cwd existence and git work-tree checks on both sides, absolute destination `pi` resolution, destination Pi version and `~/.pi/agent`, git cleanliness/divergence/SSH readiness for git moves, transcript validation, idle/in-flight checks, plus non-fatal warnings for existing destination session files, live `name` label collisions, and dirty/unpushed nested repos in `--session-only` mode). Any pre-mutation refusal exits `3` with the same refusal code as the real run, without writing, pushing, starting, or stopping anything.
+
+### Session-only moves
+
+When a Pi session runs inside an umbrella workspace folder that holds multiple repositories (so `cwd` itself is **not** a git work tree on either machine), pass `--session-only` explicitly to move only the Pi session:
+
+```sh
+# 1. Inspect the full plan, preflight checks, and nested-repo warnings first (read-only):
+node dist/src/app/cli.js 100.124.45.94/t1b local --session-only --dry-run
+
+# 2. Run the session-only move once the dry run is clean:
+node dist/src/app/cli.js 100.124.45.94/t1b local --session-only
+```
+
+- **Explicit opt-in only:** Without `--session-only`, a non-git folder refuses with `not_a_repo` and reminds you to pass `--session-only`. Passing `--session-only` when both sides *are* git work trees refuses with `session_only_in_git_repo` so git state is never silently skipped; when only one side is a git work tree, both modes refuse with `git_state_mismatch`. Passing `--session-only` for a Claude terminal refuses with `session_only_unsupported`.
+- **What moves and what stays untouched:** Carries and rewrites the single Pi JSONL transcript (credentials are never copied), resumes with `hc run --keep` and absolute `pi` path, verifies idle/in-flight safety and session identity, carries user labels, stops the source terminal, and rolls back destination terminal + transcript on failure. Git carry and source parking are skipped completely — no source files are stashed, reset, or deleted.
+- **Nested git repo warnings:** Best-effort, read-only scan of nested git repositories 1–2 levels under the source `cwd` (bounded by short timeouts and a 30-repo cap) warns in both `--dry-run` and real runs about nested repos with uncommitted changes or unpushed commits whose work will not move. Scan timeouts or caps emit a warning and never fail the move.
+- **JSON output:** Under `--json`, both `--dry-run` and moved outcomes include `"sessionOnly": true` and `"warnings": [...]`.
+
+### Terminal Label Carry Policy
+
+When resuming on the destination, `hc-teleport` carries safe user labels from the source terminal (passed as `--label=K=V` argv elements via `execFile`, no shell) so watchers, routines, and dashboards keep tracking the terminal after a move:
+
+- **Carried immediately (`hc run --label`):** User labels such as `owner`, `ticket`, and any other custom key, plus provenance `teleport.from=<source-machine>/<source-terminal>` (replaced on each move rather than accumulated).
+- **Deferred until after the source terminal stops (`hc label`):** The `name` label is applied via `hc label` only after `hc kill <source>` completes, avoiding duplicate live `name` labels during handoff. Before setting `name`, `hc-teleport` checks live terminals on the destination (`hc ls --json`) and skips `name` with a warning if another live terminal there already uses that name.
+- **Dropped runtime / source-specific labels:** `pi.*` (`pi.session`, `pi.manifest`, etc.), `claude.*`, `wake`, `where`, and `herdr.*` (such as `herdr.seen`). The new agent/core sets its own runtime labels.
+- **`herdr.space` and `herdr.tab`:** Dropped on cross-machine moves (`source_app_only`) because they identify UI objects in the source machine's Herdr app; kept only when source and destination share the same machine/app.
+- **Secret & syntax safety:** Keys containing `token`, `secret`, `key`, `password`, `passwd`, `credential`, `auth`, or `cookie` — as well as values matching known API/VCS token prefixes, JWTs, `Bearer`/`Basic` auth headers, private keys, credentialed URLs, or high-entropy opaque tokens — are dropped (`secret_suspected`) and their values are never printed in `--dry-run` or logs. Keys must match `^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$` and values must be non-empty, single-line, NUL-free, and ≤ 1024 bytes.
+- **Claude path:** Shares the same denylist and secret filter whenever a Claude terminal carries user labels; Claude terminals with only runtime labels keep upstream output unchanged.
+- **Non-fatal metadata:** A label error never fails or rolls back a move. If `hc run` rejects labels (`invalid_params` / `name_taken`), launch retries without labels and retries them individually via `hc label`; any remaining failures are reported as warnings on stderr (and in `--json` under `moved.labels.warnings`) while exiting `0`.
 
 ### Pi Credentials & Target Authentication (macOS Keychain Caveat)
 
@@ -159,11 +188,16 @@ The move adds these refusals, each exit 3 with nothing changed (a transcript ref
 |---|---|
 | `dest_executable_missing`, `dest_profile_missing`, `dest_agent_older`, `dest_agent_version_unknown` | The destination cannot run the resume command, lacks the agent's profile directory, or has an older or unreadable agent version. |
 | `dest_repo_missing` | The destination has no git work tree at the session folder's repository, or its top level differs from the source's. |
+| `source_cwd_missing`, `dest_cwd_missing` | The session's working directory does not exist on the source or destination machine. |
+| `not_a_repo` | Neither the source nor destination `cwd` is a git work tree and `--session-only` was not passed; the detail names `--session-only` and warns that working files will not be carried. |
+| `git_state_mismatch` | One side's `cwd` is a git work tree while the other side's `cwd` is an existing non-git directory (refused both with and without `--session-only`). |
+| `session_only_in_git_repo` | `--session-only` was passed while both sides are git work trees; run without `--session-only` so git state is carried. |
+| `session_only_unsupported` | `--session-only` was passed for a non-Pi (Claude) terminal. |
 | `source_detached`, `source_no_commit` | The source checkout is on a detached HEAD or has no commit. |
 | `machine_without_ssh` | The destination is not reachable over ssh from this machine, which the git carry needs. |
 | `dest_dirty` | The destination checkout has uncommitted changes. |
 | `dest_diverged` | The destination's branch holds commits the source's does not. |
-| `transcript_outside_config`, `transcript_not_text`, `transcript_line_too_long`, `transcript_missing` | The transcript cannot be carried: it lies outside the config directory, is not text, has a line over the carry's limit, or does not exist. |
+| `transcript_outside_config`, `transcript_not_text`, `transcript_line_too_long`, `transcript_missing`, `dest_transcript_conflict` | The transcript cannot be carried: it lies outside the config directory, is not text, has a line over the carry's limit, does not exist, or collides with a directory on the destination. |
 
 ## Rollback reasons (exit 4)
 

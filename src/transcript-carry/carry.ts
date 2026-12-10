@@ -79,16 +79,19 @@ export type CarryResult = {
 
 type Prepared = { destPath: string; chunks: string[] };
 
-/**
- * Writes the transcript and the files under its sibling directory to the same relative
- * paths under the destination config directory, with the source home rewritten to the
- * destination home. One end is the Mac (`local`) and the other an hc machine. Each file
- * arrives by rename, so a reader sees the old file or the whole new one; a failure part
- * way puts back what was already placed. A put-back that itself fails is reported as a
- * `TranscriptPutBackError` whose `cause` is the placing error and whose `left` names what
- * stays on the destination.
- */
-export async function carryTranscript(request: CarryRequest, deps: CarryDeps): Promise<CarryResult> {
+export type TranscriptPreflightRefusalReason = CarryRefusalReason | "dest_transcript_conflict";
+
+export type TranscriptPreflightResult =
+  | { ok: true; warnings: string[] }
+  | { ok: false; refusal: { reason: TranscriptPreflightRefusalReason; detail: string } };
+
+type PreparedTranscript = {
+  sourceName: string;
+  prepared: Prepared[];
+  destHomeCount: number;
+};
+
+async function prepareTranscript(request: CarryRequest, deps: CarryDeps): Promise<PreparedTranscript> {
   const sourceName = request.sourceMachine ?? LOCAL;
   if ((sourceName === LOCAL) === (request.machine === LOCAL)) {
     throw new RangeError(`exactly one end of a carry is the Mac (${LOCAL}), got source ${JSON.stringify(sourceName)} and destination ${JSON.stringify(request.machine)}`);
@@ -103,11 +106,63 @@ export async function carryTranscript(request: CarryRequest, deps: CarryDeps): P
   for (const path of sources) {
     const rewritten = rewrite(await readText(source, path), request.sourceHome, request.destHome);
     destHomeCount += rewritten.existing;
+    const destPath = destPathFor(path);
+    assertInside(request.destConfigDir, destPath);
     prepared.push({
-      destPath: destPathFor(path),
+      destPath,
       chunks: toChunks(rewritten.text, path),
     });
   }
+  return { sourceName, prepared, destHomeCount };
+}
+
+/**
+ * Strictly read-only preflight matching every pre-mutation refusal of `carryTranscript`,
+ * plus destination session-file collision checks (refusing when the destination path is a
+ * directory and warning when an existing file will be backed up and overwritten).
+ */
+export async function preflightTranscriptCarry(request: CarryRequest, deps: CarryDeps): Promise<TranscriptPreflightResult> {
+  let prepared: Prepared[];
+  try {
+    ({ prepared } = await prepareTranscript(request, deps));
+  } catch (error) {
+    if (error instanceof TranscriptCarryError) {
+      return { ok: false, refusal: { reason: error.reason, detail: error.message } };
+    }
+    throw error;
+  }
+  const remote = new Remote(machineFor(request.machine, deps));
+  const warnings: string[] = [];
+  for (const file of prepared) {
+    if (await remote.isDir(file.destPath)) {
+      return {
+        ok: false,
+        refusal: {
+          reason: "dest_transcript_conflict",
+          detail: `${file.destPath} on ${request.machine} is a directory, not a session file`,
+        },
+      };
+    }
+    if (await remote.exists(file.destPath)) {
+      warnings.push(
+        `destination session file already exists (${file.destPath} on ${request.machine}); moving will back it up as .teleport-<id>.prev and overwrite it`,
+      );
+    }
+  }
+  return { ok: true, warnings };
+}
+
+/**
+ * Writes the transcript and the files under its sibling directory to the same relative
+ * paths under the destination config directory, with the source home rewritten to the
+ * destination home. One end is the Mac (`local`) and the other an hc machine. Each file
+ * arrives by rename, so a reader sees the old file or the whole new one; a failure part
+ * way puts back what was already placed. A put-back that itself fails is reported as a
+ * `TranscriptPutBackError` whose `cause` is the placing error and whose `left` names what
+ * stays on the destination.
+ */
+export async function carryTranscript(request: CarryRequest, deps: CarryDeps): Promise<CarryResult> {
+  const { sourceName, prepared, destHomeCount } = await prepareTranscript(request, deps);
 
   const result: CarryResult = {
     sourceMachine: sourceName,
@@ -278,6 +333,13 @@ class Remote {
     const reply = await this.#exec(["test", "-e", path, "-o", "-L", path]);
     if (reply.code === 0 || reply.code === 1) return reply.code === 0;
     throw new HcError(`test ${path} on ${this.#machine.name} exited ${reply.code}: ${reply.stderr.trim()}`);
+  }
+
+  /** True when `path` is an existing directory on the destination. */
+  async isDir(path: string): Promise<boolean> {
+    const reply = await this.#exec(["test", "-d", path]);
+    if (reply.code === 0 || reply.code === 1) return reply.code === 0;
+    throw new HcError(`test -d ${path} on ${this.#machine.name} exited ${String(reply.code)}: ${reply.stderr.trim()}`);
   }
 
   #exec(argv: readonly string[], stdin?: string) {
